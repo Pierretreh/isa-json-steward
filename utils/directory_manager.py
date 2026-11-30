@@ -15,7 +15,10 @@ Usage:
 
 import json
 import logging
+import os
 import shutil
+import stat
+import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -23,6 +26,24 @@ from typing import Dict, List, Optional
 from .validation import is_safe_id
 
 logger = logging.getLogger(__name__)
+
+
+def _is_link_like(path: Path) -> bool:
+    """Whether *path* is a symlink or (on Windows) a directory junction.
+
+    Junctions are reparse points but not symlinks, so
+    :meth:`Path.is_symlink` alone would miss them; the
+    ``FILE_ATTRIBUTE_REPARSE_POINT`` check covers both cases on Windows.
+    """
+    if path.is_symlink():
+        return True
+    if os.name == "nt":
+        try:
+            attrs = os.lstat(path).st_file_attributes
+        except OSError:
+            return False
+        return bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    return False
 
 
 class DirectoryManager:
@@ -268,6 +289,81 @@ class DirectoryManager:
 
         return inv_path
 
+    def register_investigation_link(
+        self, investigation_id: str, target_path: str
+    ) -> Optional[Path]:
+        """
+        Expose an investigation stored OUTSIDE the investigations root as a link.
+
+        Creates ``investigations/<investigation_id>`` as a directory symlink to
+        the resolved ``target_path`` (a directory junction on Windows when
+        symlink privileges are unavailable), so ``list_investigations()`` /
+        ``list_studies()`` and the GUI pages see batch-created investigations.
+
+        Idempotent: an existing link that resolves to the same target is
+        returned as-is.  Refuses (logs and returns None) when the slot holds a
+        real directory or a link to a different target — never overwrites real
+        data.
+
+        Args:
+            investigation_id: Investigation identifier (e.g., "inv_1")
+            target_path: Path to the existing investigation directory to link
+
+        Returns:
+            Path to the link, or None on refusal/failure
+        """
+        # Validate ID to prevent path traversal
+        if not is_safe_id(investigation_id):
+            logger.error(f"Invalid investigation ID: {investigation_id}")
+            return None
+
+        target = Path(target_path).resolve()
+        if not target.is_dir():
+            logger.error(f"Link target is not an existing directory: {target}")
+            return None
+
+        if not self.create_directory(self.get_investigations_root()):
+            return None
+
+        link_path = self.get_investigation_path(investigation_id)
+
+        # Existing-entry check (is_symlink() covers dangling links, for which
+        # exists() is False).
+        if link_path.is_symlink() or link_path.exists():
+            if _is_link_like(link_path) and os.path.realpath(link_path) == os.path.realpath(
+                target
+            ):
+                logger.info(f"Investigation link already registered: {link_path} -> {target}")
+                return link_path
+            logger.error(f"Refusing to replace existing investigation entry: {link_path}")
+            return None
+
+        try:
+            link_path.symlink_to(target, target_is_directory=True)
+        except OSError as exc:
+            if os.name != "nt":
+                logger.error(
+                    f"Error creating investigation link {link_path}: {exc}", exc_info=True
+                )
+                return None
+            # Windows fallback: directory junction (no admin/developer-mode
+            # privilege needed) — behaves as a directory for is_dir()/iterdir().
+            completed = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_path), str(target)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if completed.returncode != 0 or not _is_link_like(link_path):
+                logger.error(
+                    f"Error creating investigation link {link_path}: "
+                    f"{completed.stderr.strip() or exc}"
+                )
+                return None
+
+        logger.info(f"Registered investigation link: {link_path} -> {target}")
+        return link_path
+
     # ----------------------------------------------------------------------
     # File Operation Methods
     # ----------------------------------------------------------------------
@@ -398,6 +494,11 @@ class DirectoryManager:
         """
         Delete a study directory and all its contents.
 
+        Transparent with respect to registered investigation links: when the
+        investigation is a link/junction (see ``register_investigation_link``),
+        the deletion goes THROUGH the link and removes the real study folder
+        in the link target.
+
         Args:
             investigation_id: Investigation identifier
             study_id: Study identifier
@@ -431,6 +532,11 @@ class DirectoryManager:
         """
         Delete an investigation directory and all its studies.
 
+        Link-aware (GAP-7): when the entry is a registered link/junction (see
+        ``register_investigation_link``), only the LINK is removed — the
+        target investigation data is preserved.  A real directory is deleted
+        recursively as before.
+
         Args:
             investigation_id: Investigation identifier
 
@@ -444,11 +550,22 @@ class DirectoryManager:
 
         inv_path = self.get_investigation_path(investigation_id)
 
-        if not inv_path.exists():
+        if not inv_path.exists() and not inv_path.is_symlink():
             logger.warning(f"Investigation path does not exist: {inv_path}")
             return False
 
         try:
+            if _is_link_like(inv_path):
+                # Remove the LINK only — never rmtree through it.
+                target = os.path.realpath(inv_path)
+                try:
+                    inv_path.unlink()
+                except OSError:
+                    # Windows junctions / directory symlinks are removed with
+                    # rmdir (removes the link, never the target).
+                    inv_path.rmdir()
+                logger.info(f"Removed investigation link: {inv_path} (data remains at {target})")
+                return True
             shutil.rmtree(inv_path)
             logger.info(f"Deleted investigation: {inv_path}")
             return True

@@ -213,17 +213,21 @@ class TestPathABuildPerSampleProcesses:
         )
         processes = isa_json_generator._build_per_sample_processes(assay, samples, {})
         by_id = {p.process_id: p for p in processes}
+        # The .wsp workflow file gets its OWN workflow process (it carries no
+        # condition information), not the generic unassigned fallback.
         assert set(by_id) == {
             "#process/facs_#sample/1",
             "#process/facs_#sample/2",
-            "#process/facs_unassigned",
+            "#process/facs_workflow",
         }
-        unassigned = by_id["#process/facs_unassigned"]
-        assert unassigned.inputs == []
-        assert {f["@id"] for f in unassigned.outputs} == {"df3"}
+        workflow = by_id["#process/facs_workflow"]
+        assert workflow.inputs == []
+        assert {f["@id"] for f in workflow.outputs} == {"df3"}
         assert {f["@id"] for f in by_id["#process/facs_#sample/1"].outputs} == {"df1"}
         assert {f["@id"] for f in by_id["#process/facs_#sample/2"].outputs} == {"df2"}
-        # The unassigned file is flagged, the mapped files are attributed.
+        # The workflow file carries no sample attribution (Group 11 defect 4:
+        # it is flagged "unassigned", not the "#workflow" sentinel), the
+        # mapped files are attributed to their samples.
         comments = {f["name"]: f for f in assay.data_files}
         derived = [
             c

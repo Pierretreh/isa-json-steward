@@ -535,6 +535,46 @@ class TestTemplateLayer:
         assert result.status == "passed"
         assert result.warnings == []
 
+    def test_each_assay_validated_against_its_own_template(self):
+        """Group-2 defect 13: two assays, two templates (facs + calcein)."""
+        facs_assay = {
+            "comments": [{"name": "Experiment Type", "value": "facs"}],
+            "measurementType": {"annotationValue": "flow cytometry assay"},
+            "processSequence": [
+                {
+                    "parameterValues": [
+                        {"category": {"parameterName": {"annotationValue": "flow rate"}}}
+                    ]
+                }
+            ],
+        }
+        calcein_assay = {
+            "comments": [{"name": "Experiment Type", "value": "calcein"}],
+            "measurementType": {"annotationValue": "cell viability assay"},
+            "processSequence": [
+                {
+                    "parameterValues": [
+                        {"category": {"parameterName": {"annotationValue": "cell density"}}}
+                    ]
+                }
+            ],
+        }
+        ctx = {
+            "classifications": {"E1": {"template": "calcein_assay.json"}},
+            "investigation": {
+                "studies": [
+                    {"identifier": "E1", "assays": [facs_assay, calcein_assay]}
+                ]
+            },
+        }
+        validator = TemplateValidator(str(TEMPLATES_ROOT))
+        result = validator.validate("inv.json", ctx)
+        # The facs assay is checked against the facs template (its own), not
+        # the study-level calcein template.
+        assert any("gating strategy" in warning for warning in result.warnings)
+        # The calcein assay is also checked against calcein.
+        assert any("calcein concentration" in warning for warning in result.warnings)
+
     def test_missing_templates_root_graceful(self):
         ctx = _template_ctx({"measurementType": {}})
         validator = TemplateValidator("/nonexistent/templates")
@@ -852,3 +892,53 @@ class TestProfileConfig:
         assert config["semantic"]["cache_dir"] == "ontologies/cached"
         assert config["semantic"]["max_parse_mb"] == 50
         assert config["enable_ols"] is False  # OLS stays off by default
+
+
+class TestDataFileLayerResolvesStudyFiles:
+    def test_data_file_layer_reads_studies_study_json(self, tmp_path: Path):
+        """Stub investigation studies are resolved to studies/<id>/study.json.
+
+        Regression for the vacuous "Validated 0 files" report (defect S11).
+        """
+        from utils.batch.validation_layers import DataFileLayer
+
+        investigation = tmp_path / "inv"
+        study_dir = investigation / "studies" / "study_INM1001"
+        study_dir.mkdir(parents=True)
+        (study_dir / "files" / "original").mkdir(parents=True)
+        (study_dir / "files" / "original" / "image.png").write_bytes(b"\x89PNG")
+        full_study = {
+            "identifier": "study_INM1001",
+            "assays": [
+                {
+                    "assay_id": "assay_INM1001_microscopy",
+                    "dataFiles": [
+                        {"@id": "#data/1", "name": "image.png", "filename": "image.png"}
+                    ],
+                }
+            ],
+        }
+        (study_dir / "study.json").write_text(
+            json.dumps(full_study), encoding="utf-8"
+        )
+        inv_json = investigation / "inv.json"
+        inv_json.write_text(
+            json.dumps(
+                {
+                    "investigation": {
+                        "studies": [
+                            {
+                                "@id": "#study/study_INM1001",
+                                "identifier": "study_INM1001",
+                                "filename": "studies/study_INM1001",
+                                "title": "stub",
+                            }
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        layer = DataFileLayer().validate(str(inv_json), {})
+        assert layer.details["files"] == 1
+        assert layer.details["missing"] == 0

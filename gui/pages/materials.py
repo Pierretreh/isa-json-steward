@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QSplitter,
     QTableWidget,
@@ -46,7 +47,10 @@ class MaterialsPage(ScrollablePage):
         self.material_manager = None
         self.materials = []
         self.current_filter = "All"
+        self.current_scope = "Current study"
         self.preview_helper = None
+        self._visible_rows = []
+        self._helpers = {}
         self.setup_materials_ui()
 
     def setup_materials_ui(self):
@@ -71,6 +75,40 @@ class MaterialsPage(ScrollablePage):
         self.type_filter.currentTextChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self.type_filter)
 
+        scope_label = QLabel("Scope:")
+        scope_label.setStyleSheet("font-weight: 500;")
+        filter_layout.addWidget(scope_label)
+
+        self.scope_combo = QComboBox()
+        set_test_id(
+            self.scope_combo,
+            "page.materials.scopeCombo",
+            accessible_name="Material scope",
+        )
+        self.scope_combo.setAccessibleDescription(
+            "Show materials of the current study or of the whole investigation"
+        )
+        self.scope_combo.addItems(["Current study", "All studies in investigation"])
+        self.scope_combo.currentTextChanged.connect(self._on_scope_changed)
+        filter_layout.addWidget(self.scope_combo)
+
+        search_label = QLabel("Search:")
+        search_label.setStyleSheet("font-weight: 500;")
+        filter_layout.addWidget(search_label)
+
+        self.search_edit = QLineEdit()
+        set_test_id(
+            self.search_edit,
+            "page.materials.searchField",
+            accessible_name="Search materials",
+        )
+        self.search_edit.setAccessibleDescription(
+            "Filter materials by name, study, or factor value (treatment, donor, ...)"
+        )
+        self.search_edit.setPlaceholderText("Search name, study or factor value...")
+        self.search_edit.textChanged.connect(self._on_search_changed)
+        filter_layout.addWidget(self.search_edit)
+
         filter_layout.addStretch()
         self.add_layout(filter_layout)
 
@@ -85,18 +123,19 @@ class MaterialsPage(ScrollablePage):
         self.table = QTableWidget()
         set_test_id(self.table, "page.materials.materialsTable", accessible_name="Materials table")
         self.table.setAccessibleDescription("Materials of the current study")
-        self.table.setColumnCount(5)
+        self.table.setColumnCount(7)
         self.table.setHorizontalHeaderLabels(
-            ["Name", "Type", "ID", "Characteristics", "Derives From"]
+            ["Name", "Study", "Type", "ID", "Factor Values", "Characteristics", "Derives From"]
         )
         # U-08: content columns size to their content (full header text or a
         # clean "…" instead of mid-word clipping) and the last column
         # stretches, so the table never forces horizontal scrolling.
         header = self.table.horizontalHeader()
-        for col in range(4):
+        for col in range(6):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         header.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
@@ -230,10 +269,11 @@ class MaterialsPage(ScrollablePage):
         Args:
             visible_count: Number of rows the table is about to show.
         """
-        if not self.main_window.current_study:
+        scope_all = self.current_scope == "All studies in investigation"
+        if not self.main_window.current_study and not scope_all:
             text = "Select a study to view its materials"
         elif not self.materials:
-            text = "No materials in this study"
+            text = "No materials in this study" if not scope_all else "No materials found"
         else:
             text = "No materials match the current filter"
         self.empty_placeholder.setText(text)
@@ -243,15 +283,52 @@ class MaterialsPage(ScrollablePage):
         self.table.setVisible(not empty)
 
     def refresh(self):
-        """Refresh the materials table."""
+        """Refresh the materials table (respects scope; see ``_repopulate_table``)."""
         self.table.setRowCount(0)
         self.materials = []
+        self._visible_rows = []
+        self._helpers = {}
         self.preview_helper = None
         self._update_action_states()
 
         # Reset details panel
         self.details_browser.setHtml("<span>Select a material to view details</span>")
         self._update_empty_state(0)
+
+        scope_all = self.current_scope == "All studies in investigation"
+        dm = self.main_window.get_directory_manager()
+        inv_id = self.main_window.current_investigation or "inv_1"
+        study_id = self.main_window.current_study or "study_1"
+
+        if scope_all:
+            # Investigation-wide scope: every study's sources + samples + other
+            # materials (converted datasets can hold 1,000+ samples) with their
+            # factor values, filterable via the search box.
+            if not self.main_window.current_investigation:
+                return
+            for scope_study_id in dm.list_studies(inv_id):
+                study_data = self._load_study_data(inv_id, scope_study_id)
+                if not study_data:
+                    continue
+                try:
+                    self._helpers[scope_study_id] = ISAJsonPreviewHelper(study_data)
+                except Exception as e:
+                    logger.error(f"[MaterialsPage] Error building preview helper: {e}")
+                manager = MaterialManager(
+                    study_data, dm, investigation_id=inv_id, study_id=scope_study_id
+                )
+                for material in manager.get_all_materials():
+                    material["_study_id"] = scope_study_id
+                    self.materials.append(material)
+            # Keep a current-study manager around for add/edit/save actions.
+            self.material_manager = MaterialManager(
+                self.main_window.get_study_data() or {},
+                dm,
+                investigation_id=inv_id,
+                study_id=study_id,
+            )
+            self.repopulate_table()
+            return
 
         # Check if study is selected
         if not self.main_window.current_study:
@@ -266,16 +343,15 @@ class MaterialsPage(ScrollablePage):
         # Build preview helper for ISA-JSON resolution
         try:
             self.preview_helper = ISAJsonPreviewHelper(study_data)
+            self._helpers[study_id] = self.preview_helper
         except Exception as e:
             logger.error(f"[MaterialsPage] Error building preview helper: {e}")
 
         # Always reinitialize material manager to pick up the latest study data
         # (the study_data dict is replaced when a new study is selected)
-        inv_id = self.main_window.current_investigation or "inv_1"
-        study_id = self.main_window.current_study or "study_1"
         self.material_manager = MaterialManager(
             study_data,
-            self.main_window.get_directory_manager(),
+            dm,
             investigation_id=inv_id,
             study_id=study_id,
         )
@@ -287,43 +363,121 @@ class MaterialsPage(ScrollablePage):
         if not self.materials:
             self.materials = self._collect_assay_materials(study_data)
 
-        # Apply filter
-        filtered_materials = self._apply_filter(self.materials)
+        for material in self.materials:
+            material["_study_id"] = study_id
 
-        # Populate table
+        self.repopulate_table()
+
+    def repopulate_table(self):
+        """Re-apply the type filter + search and rebuild the rows.
+
+        Kept separate from ``refresh()`` so search keystrokes never reload
+        study data (investigation scope can span 150+ studies).
+        """
+        self.table.setRowCount(0)
+
+        filtered_materials = self._apply_filter(self.materials)
+        self._visible_rows = filtered_materials
+
         for material in filtered_materials:
             row = self.table.rowCount()
             self.table.insertRow(row)
-
-            self.table.setItem(row, 0, QTableWidgetItem(material.get("name", "")))
-
-            material_type = material.get("materialType", "")
-            type_display = material_type
-            if material_type == "source":
-                type_display = "Source"
-            elif material_type == "sample":
-                type_display = "Sample"
-            elif material_type == "otherMaterial":
-                type_display = "Other"
-            self.table.setItem(row, 1, QTableWidgetItem(type_display))
-
-            self.table.setItem(row, 2, QTableWidgetItem(material.get("@id", "")))
-
-            # Characteristics count
-            characteristics = material.get("characteristics", [])
-            char_count = len(characteristics)
-            char_text = f"{char_count} characteristic(s)"
-            self.table.setItem(row, 3, QTableWidgetItem(char_text))
-
-            # Derives from
-            derives_from = material.get("derivesFrom", [])
-            derives_text = ", ".join(derives_from[:3])  # Show first 3
-            if len(derives_from) > 3:
-                derives_text += f" (+{len(derives_from) - 3} more)"
-            self.table.setItem(row, 4, QTableWidgetItem(derives_text))
+            self._add_material_row(row, material)
 
         self._update_empty_state(len(filtered_materials))
         self._update_action_states()
+
+    def _load_study_data(self, inv_id: str, study_id: str) -> dict:
+        """Load one study.json (bare dict or ISA-JSON wrapper) or {}."""
+        try:
+            study_json = self.main_window.get_directory_manager().get_study_json_path(
+                inv_id, study_id
+            )
+            if not study_json.exists():
+                return {}
+            with open(study_json, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            return loaded if isinstance(loaded, dict) else {}
+        except Exception as e:
+            logger.error(f"[MaterialsPage] Error loading {inv_id}/{study_id}: {e}")
+            return {}
+
+    def _add_material_row(self, row: int, material: dict):
+        """Fill one table row: name, study, type, id, factor values, ..."""
+        self.table.setItem(row, 0, QTableWidgetItem(material.get("name", "")))
+        self.table.setItem(row, 1, QTableWidgetItem(material.get("_study_id", "")))
+
+        material_type = material.get("materialType", "")
+        type_display = material_type
+        if material_type == "source":
+            type_display = "Source"
+        elif material_type == "sample":
+            type_display = "Sample"
+        elif material_type == "otherMaterial":
+            type_display = "Other"
+        self.table.setItem(row, 2, QTableWidgetItem(type_display))
+
+        self.table.setItem(row, 3, QTableWidgetItem(material.get("@id", "")))
+
+        # Factor values: compact "treatment=X; concentration=2 micromolar"
+        # with the full unit/accession detail in the tooltip.
+        helper = self._helpers.get(material.get("_study_id"))
+        factor_texts = []
+        factor_details = []
+        for fv in material.get("factorValues", []):
+            label, value, detail = self._factor_display(fv, helper)
+            factor_texts.append(f"{label}={value}")
+            factor_details.append(f"{label}={detail}")
+        factor_item = QTableWidgetItem("; ".join(factor_texts))
+        if factor_details:
+            factor_item.setToolTip("\n".join(factor_details))
+        self.table.setItem(row, 4, factor_item)
+
+        # Characteristics count
+        characteristics = material.get("characteristics", [])
+        char_count = len(characteristics)
+        char_text = f"{char_count} characteristic(s)"
+        self.table.setItem(row, 5, QTableWidgetItem(char_text))
+
+        # Derives from -- may be a single reference dict in converted
+        # datasets (never slice a dict).
+        derives_from = material.get("derivesFrom")
+        if derives_from is None:
+            derives_from = []
+        elif isinstance(derives_from, dict):
+            derives_from = [derives_from]
+        derives_names = []
+        for ref in derives_from[:3]:  # Show first 3
+            ref_id = ref.get("@id", "") if isinstance(ref, dict) else str(ref)
+            if helper:
+                derives_names.append(helper.resolve_material_name(ref_id))
+            else:
+                derives_names.append(ref_id)
+        derives_text = ", ".join(derives_names)
+        if len(derives_from) > 3:
+            derives_text += f" (+{len(derives_from) - 3} more)"
+        self.table.setItem(row, 6, QTableWidgetItem(derives_text))
+
+    @staticmethod
+    def _factor_display(factor_value: dict, helper) -> tuple:
+        """Return ``(label, compact_value, detail_value)`` for one factor value."""
+        cat_ref = factor_value.get("category", {})
+        cat_id = cat_ref.get("@id", "") if isinstance(cat_ref, dict) else str(cat_ref)
+        value_obj = factor_value.get("value", {})
+        if helper:
+            label = helper._factor_label(factor_value)
+            value = helper._factor_value_display(factor_value, include_accession=False)
+            detail = helper._factor_value_display(factor_value, include_accession=True)
+            return label, value, detail
+        label = cat_id.rstrip("/").split("/")[-1] if "/" in cat_id else cat_id
+        if isinstance(value_obj, dict):
+            value = str(value_obj.get("annotationValue", value_obj.get("value", "")))
+            unit = value_obj.get("unit")
+            if isinstance(unit, dict) and unit.get("annotationValue"):
+                value = f"{value} {unit['annotationValue']}"
+        else:
+            value = str(value_obj)
+        return label, value, value
 
     def _collect_assay_materials(self, study_data: dict) -> list:
         """
@@ -398,19 +552,56 @@ class MaterialsPage(ScrollablePage):
         return materials
 
     def _apply_filter(self, materials):
-        """Apply the current filter to materials."""
-        if self.current_filter == "All":
-            return materials
+        """Apply the current type filter and search text to materials."""
+        filtered = materials
 
-        type_map = {"Sources": "source", "Samples": "sample", "Other Materials": "otherMaterial"}
+        if self.current_filter != "All":
+            type_map = {
+                "Sources": "source",
+                "Samples": "sample",
+                "Other Materials": "otherMaterial",
+            }
+            filter_type = type_map.get(self.current_filter, "")
+            filtered = [m for m in filtered if m.get("materialType", "") == filter_type]
 
-        filter_type = type_map.get(self.current_filter, "")
-        return [m for m in materials if m.get("materialType", "") == filter_type]
+        search_text = ""
+        if hasattr(self, "search_edit"):
+            search_text = self.search_edit.text().strip().lower()
+        if search_text:
+            filtered = [m for m in filtered if self._matches_search(m, search_text)]
+
+        return filtered
+
+    def _matches_search(self, material: dict, search_text: str) -> bool:
+        """Whether a material matches the search text.
+
+        Searches the name, study id and every factor value, so materials can
+        be filtered by treatment / concentration / donor / eye / modifier /
+        control_type / time point (the factor categories of converted
+        datasets such as inv_ukf).
+        """
+        haystacks = [material.get("name", ""), material.get("_study_id", "")]
+        for fv in material.get("factorValues", []):
+            _label, value, detail = self._factor_display(
+                fv, self._helpers.get(material.get("_study_id"))
+            )
+            haystacks.append(value)
+            haystacks.append(detail)
+        return search_text in " ".join(str(h) for h in haystacks).lower()
 
     def _on_filter_changed(self, filter_type):
         """Handle filter change."""
         self.current_filter = filter_type
+        self.repopulate_table()
+
+    def _on_scope_changed(self, scope: str):
+        """Handle scope change (current study vs whole investigation)."""
+        self.current_scope = scope
         self.refresh()
+
+    def _on_search_changed(self, text: str):
+        """Handle search text change (re-filter without reloading data)."""
+        self.repopulate_table()
 
     def _on_selection_changed(self):
         """Handle table selection change - update the details preview."""
@@ -421,7 +612,7 @@ class MaterialsPage(ScrollablePage):
             return
 
         row = selected_rows[0].row()
-        filtered_materials = self._apply_filter(self.materials)
+        filtered_materials = self._visible_rows
 
         if row < len(filtered_materials):
             material = filtered_materials[row]
@@ -436,8 +627,9 @@ class MaterialsPage(ScrollablePage):
         Args:
             material: Material dict from ISA-JSON
         """
-        if self.preview_helper:
-            html = self.preview_helper.get_material_preview_html(material)
+        helper = self._helpers.get(material.get("_study_id")) or self.preview_helper
+        if helper:
+            html = helper.get_material_preview_html(material)
             self.details_browser.setHtml(html)
         else:
             # Fallback: basic display without ISA-JSON resolution
@@ -505,8 +697,8 @@ class MaterialsPage(ScrollablePage):
             return
         row = selected_rows[0].row()
 
-        # Get material from filtered materials
-        filtered_materials = self._apply_filter(self.materials)
+        # Get material from the currently visible rows
+        filtered_materials = self._visible_rows
         if row < len(filtered_materials):
             material_data = filtered_materials[row]
         else:
@@ -554,8 +746,8 @@ class MaterialsPage(ScrollablePage):
             return
         row = selected_rows[0].row()
 
-        # Get material from filtered materials
-        filtered_materials = self._apply_filter(self.materials)
+        # Get material from the currently visible rows
+        filtered_materials = self._visible_rows
         if row < len(filtered_materials):
             material_data = filtered_materials[row]
         else:

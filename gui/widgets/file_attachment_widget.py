@@ -96,8 +96,10 @@ class FileAttachmentWidget(QWidget):
         scroll.setWidget(scroll_content)
         layout.addWidget(scroll)
 
-        # Summary label
-        self.summary_label = QLabel("No files attached")
+        # Summary label (reflects linked/attached files, not a fixed hint).
+        file_count = len(self.attached_files)
+        summary_text = f"{file_count} file(s) attached" if file_count else "No files attached"
+        self.summary_label = QLabel(summary_text)
         set_ui_role(self.summary_label, "muted")
         self.summary_label.setStyleSheet("font-style: italic;")
         layout.addWidget(self.summary_label)
@@ -117,6 +119,9 @@ class FileAttachmentWidget(QWidget):
         required = attachment_spec.get("required", False)
         file_type = attachment_spec.get("fileType", "data")
         _multiple = attachment_spec.get("multiple", False)  # noqa: F841
+        # Read-only sections (e.g. ISA-JSON data-file outputs surfaced by the
+        # Process Sequence page) show linked files without import/remove.
+        read_only = bool(attachment_spec.get("readOnly", False))
 
         # Create group box (U-03: no widget-level stylesheet -- the theme QSS
         # ``QGroupBox`` rules own border and title color for both themes)
@@ -149,10 +154,11 @@ class FileAttachmentWidget(QWidget):
         type_layout.addStretch()
         layout.addLayout(type_layout)
 
-        # Import button (type-specific)
-        import_btn = self._create_import_button(attachment_spec)
-        import_btn.clicked.connect(lambda: self._on_import_file(attachment_spec))
-        layout.addWidget(import_btn)
+        # Import button (type-specific) -- hidden for read-only sections.
+        if not read_only:
+            import_btn = self._create_import_button(attachment_spec)
+            import_btn.clicked.connect(lambda: self._on_import_file(attachment_spec))
+            layout.addWidget(import_btn)
 
         # Attached files list
         files_container = QWidget()
@@ -324,26 +330,27 @@ class FileAttachmentWidget(QWidget):
         layout.addLayout(info_layout)
         layout.addStretch()
 
-        # Remove button
-        remove_btn = QPushButton("×")
-        remove_btn.setFixedSize(24, 24)
-        remove_btn.setAccessibleName("Remove attached file")
-        remove_btn.setAccessibleDescription("Remove this file from the attachments")
-        remove_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #dc3545;
-                color: white;
-                border: none;
-                border-radius: 12px;
-                font-weight: bold;
-                font-size: 14px;
-            }
-            QPushButton:hover {
-                background-color: #c82333;
-            }
-        """)
-        remove_btn.clicked.connect(lambda: self._on_remove_file(file_meta))
-        layout.addWidget(remove_btn)
+        # Remove button (omitted for read-only / linked ISA-JSON files).
+        if not file_meta.get("read_only", False):
+            remove_btn = QPushButton("×")
+            remove_btn.setFixedSize(24, 24)
+            remove_btn.setAccessibleName("Remove attached file")
+            remove_btn.setAccessibleDescription("Remove this file from the attachments")
+            remove_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #dc3545;
+                    color: white;
+                    border: none;
+                    border-radius: 12px;
+                    font-weight: bold;
+                    font-size: 14px;
+                }
+                QPushButton:hover {
+                    background-color: #c82333;
+                }
+            """)
+            remove_btn.clicked.connect(lambda: self._on_remove_file(file_meta))
+            layout.addWidget(remove_btn)
 
         return widget
 

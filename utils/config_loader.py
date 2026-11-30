@@ -1031,6 +1031,18 @@ class ProfileLoader:
         """Return the full type-keywords mapping."""
         return dict(self._get_section("experiment_patterns").get("type_keywords", {}))
 
+    def get_eln_text_assay_keywords(self) -> Dict[str, List[str]]:
+        """Return ELN-prose assay keywords (``eln_text_assay_keywords``).
+
+        Kept separate from ``type_keywords`` on purpose: those keywords drive
+        the *file-based* assay detection and gating them is part of the
+        inv_ukf regression contract, while these only describe free-text
+        inference from ResearchSpace ELN records.
+        """
+        return dict(
+            self._get_section("experiment_patterns").get("eln_text_assay_keywords", {})
+        )
+
     def get_type_file_indicators(self) -> Dict[str, List[str]]:
         """Return the type-file-indicator mapping."""
         return dict(self._get_section("experiment_patterns").get("type_file_indicators", {}))

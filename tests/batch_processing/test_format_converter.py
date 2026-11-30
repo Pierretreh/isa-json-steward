@@ -14,6 +14,7 @@ Covers:
 """
 
 import json
+import logging
 import struct
 from pathlib import Path
 
@@ -1045,7 +1046,11 @@ class TestConvertCziToTiff:
         assert Path(results[0]).exists()
 
     def test_convert_czi_reuses_existing_tiff(self, tmp_path):
-        """Test CZI→TIFF reuses existing TIFF alongside CZI."""
+        """Test CZI→TIFF reuses existing TIFF alongside CZI.
+
+        The existing TIFF is copied into the output dir so the manifest
+        never points into the source tree (GAP: existing_tiff shortcut).
+        """
         czi_path = tmp_path / "image.czi"
         czi_path.write_bytes(b"ZISRAW" + b"\x00" * 200)
         tiff_path = tmp_path / "image.tif"
@@ -1055,8 +1060,10 @@ class TestConvertCziToTiff:
         fc = FormatConverter()
         results = fc.convert_czi_to_tiff(str(czi_path), str(output_dir))
         assert len(results) >= 1
-        # Should reuse existing TIFF
-        assert str(tiff_path) in results
+        # Should reuse existing TIFF (copied into the output dir)
+        copied = output_dir / "image.tif"
+        assert str(copied) in results
+        assert copied.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1160,3 +1167,108 @@ class TestConvertLifToTiff:
         )
         assert tiff_path != ""
         assert Path(tiff_path).exists()
+
+
+# ---------------------------------------------------------------------------
+# GAP-3: Stage-4 candidate scoping (include_folders)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestGap3ScopedCandidateFiles:
+    """``_iter_candidate_files`` / ``batch_convert_folder`` scoping (GAP-3).
+
+    With ``include_folders`` only files under the selected experiment
+    folders are converted (and never a full scan when nothing resolves);
+    without it the legacy ``folder.rglob("*")`` behavior applies.
+    """
+
+    @staticmethod
+    def _make_tree(root):
+        """Two experiment folders (one nested) plus a stray top-level file."""
+        (root / "E1_a").mkdir()
+        (root / "E2_b").mkdir()
+        (root / "E1_a" / "nested").mkdir()
+        (root / "E1_a" / "a.xml").write_text("<root><a>1</a></root>", encoding="utf-8")
+        (root / "E1_a" / "nested" / "deep.xml").write_text(
+            "<root><d>2</d></root>", encoding="utf-8"
+        )
+        (root / "E2_b" / "b.xml").write_text("<root><b>3</b></root>", encoding="utf-8")
+        (root / "top.xml").write_text("<root><t>4</t></root>", encoding="utf-8")
+
+    def test_scoped_yields_only_selected_folder_files(self, tmp_path):
+        converter = FormatConverter()
+        self._make_tree(tmp_path)
+
+        files = [
+            p for p in converter._iter_candidate_files(tmp_path, ["E1_a"]) if p.is_file()
+        ]
+
+        assert sorted(p.name for p in files) == ["a.xml", "deep.xml"]
+        assert all("E1_a" in p.parts for p in files)
+
+    def test_unresolvable_spec_is_warned_and_ignored(self, tmp_path, caplog):
+        converter = FormatConverter()
+        self._make_tree(tmp_path)
+
+        with caplog.at_level(logging.WARNING):
+            files = [
+                p
+                for p in converter._iter_candidate_files(tmp_path, ["E99_nope", "E1_a"])
+                if p.is_file()
+            ]
+
+        assert sorted(p.name for p in files) == ["a.xml", "deep.xml"]
+        assert "did not resolve" in caplog.text
+
+    def test_no_spec_resolves_never_falls_back_to_full_scan(self, tmp_path, caplog):
+        converter = FormatConverter()
+        self._make_tree(tmp_path)
+
+        with caplog.at_level(logging.ERROR):
+            files = [
+                p for p in converter._iter_candidate_files(tmp_path, ["E99_nope"]) if p.is_file()
+            ]
+
+        assert files == []
+        assert "converting nothing" in caplog.text
+
+    def test_unscoped_keeps_legacy_full_scan(self, tmp_path):
+        converter = FormatConverter()
+        self._make_tree(tmp_path)
+
+        files = [
+            p for p in converter._iter_candidate_files(tmp_path, None) if p.is_file()
+        ]
+
+        assert sorted(p.name for p in files) == ["a.xml", "b.xml", "deep.xml", "top.xml"]
+
+    def test_batch_convert_folder_scopes_conversion(self, tmp_path):
+        converter = FormatConverter()
+        self._make_tree(tmp_path)
+        output_dir = tmp_path / "out"
+
+        results = converter.batch_convert_folder(
+            str(tmp_path), str(output_dir), include_folders=["E1_a"]
+        )
+
+        assert sorted(Path(r.source_file).name for r in results) == ["a.xml", "deep.xml"]
+        assert all("E1_a" in Path(r.source_file).parts for r in results)
+        # Converted files are namespaced per experiment (subdirectories).
+        converted = sorted(p.name for p in (output_dir / "converted").rglob("*.json"))
+        assert converted == ["a.json", "deep.json"]
+        # Both land under the E1_a experiment namespace.
+        assert all("E1_a" in p.parts for p in (output_dir / "converted").rglob("*.json"))
+        manifest = converter.get_conversion_manifest(str(output_dir))
+        assert manifest["total_files"] == 2
+
+    def test_batch_convert_folder_with_no_resolvable_include_converts_nothing(self, tmp_path):
+        converter = FormatConverter()
+        self._make_tree(tmp_path)
+        output_dir = tmp_path / "out"
+
+        results = converter.batch_convert_folder(
+            str(tmp_path), str(output_dir), include_folders=["E99_nope"]
+        )
+
+        assert results == []

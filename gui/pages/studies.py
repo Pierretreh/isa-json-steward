@@ -244,8 +244,12 @@ class StudiesPage(ScrollablePage):
                                 # Complete ISA-JSON structure: study name is in studies[0].title
                                 study_name = study_data["studies"][0].get("title", "")
                             else:
-                                # Simple study structure
-                                study_name = study_data.get("study_name", "")
+                                # Bare study dict (converted datasets, e.g. inv_ukf)
+                                # carries the title directly; older simple
+                                # structures used "study_name".
+                                study_name = study_data.get("study_name") or study_data.get(
+                                    "title", ""
+                                )
                             if study_name:
                                 study_item.setText(0, f"{study_id} - {study_name}")
                 except Exception as e:  # noqa: F841
@@ -541,12 +545,43 @@ class StudiesPage(ScrollablePage):
 
             preview_helper = ISAJsonPreviewHelper(study_data)
             html = preview_helper.get_study_preview_html()
+            html += self._files_on_disk_html(dm, inv_id, study_id)
             self.details_browser.setHtml(html)
 
         except Exception as e:
             self.details_browser.setHtml(
                 f'<span style="color: #dc3545;">Error loading study: {ISAJsonPreviewHelper._escape(str(e))}</span>'  # noqa: E501
             )
+
+    def _files_on_disk_html(self, dm, inv_id: str, study_id: str) -> str:
+        """Summarize the study's on-disk file sets (original vs converted).
+
+        Converted datasets (e.g. inv_ukf) keep the two sets under
+        ``files/original/`` and ``files/converted/``; the ISA-JSON dataFiles
+        only reference the originals, so the counts here are the only place
+        the converted set is visible from the studies page.
+        """
+        try:
+            study_path = dm.get_study_path(inv_id, study_id)
+        except Exception:
+            return ""
+
+        parts = []
+        for label, subdir in (("Original files", "original"), ("Converted files", "converted")):
+            target = study_path / "files" / subdir
+            if target.is_dir():
+                count = sum(1 for p in target.iterdir() if p.is_file())
+            else:
+                count = 0
+            parts.append(f"{label}: {count}")
+
+        if not any(study_path.glob("files/*")):
+            return ""
+
+        return (
+            '<br><b>Files on disk:</b> '
+            f"{ISAJsonPreviewHelper._escape(' | '.join(parts))}<br>"
+        )
 
     def on_enter(self):
         """Called when the page is shown."""

@@ -100,13 +100,19 @@ config/data_manifest.json
 # Agent-tool observability artifacts (gui/agent_tools) — never commit
 reports/*
 !reports/.gitkeep
+
+# Scratch area (glue subset convert/analyze loop, probe outputs)
+tmp/
 crash_reports/
+# ELN staging (materialized payload folders + .eln.json sidecars) — scratch
+staging/
 
 # Private project data (never commit to core repo)
 private-data/
 *-private/
 investigations/
 exports/
+output/
 
 # Profile directories (load via --profile flag)
 domain-profile/
@@ -132,3 +138,4 @@ ontologies/cached/
 # Stray test-artifact temp dirs (regenerable stubs/caches)
 _tmp_cache/
 _tmp_t/
+.pytest-tmp/

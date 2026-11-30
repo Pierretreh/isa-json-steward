@@ -24,6 +24,8 @@ Covers:
 """
 
 import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -435,3 +437,83 @@ class TestLoadSettings:
         dm = DirectoryManager(base_path=str(tmp_path))
         dm._load_settings()
         assert dm._settings == {"key": "value"}
+
+
+# ---------------------------------------------------------------------------
+# register_investigation_link and link-aware delete_investigation (GAP-7)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestRegisterInvestigationLink:
+    """Tests for register_investigation_link and link-aware delete_investigation."""
+
+    @staticmethod
+    def _make_target(tmp_path, name="external_inv"):
+        """Create an external investigation directory with one study."""
+        target = tmp_path / "external" / name
+        (target / "studies" / "study_1").mkdir(parents=True)
+        (target / "studies" / "study_1" / "data.txt").write_text("keep", encoding="utf-8")
+        return target
+
+    def test_creates_link_visible_in_listing(self, dm, tmp_path):
+        target = self._make_target(tmp_path)
+
+        link = dm.register_investigation_link("inv_link", str(target))
+
+        assert link is not None
+        assert link.is_dir()
+        assert Path(os.path.realpath(link)) == Path(os.path.realpath(target))
+        assert "inv_link" in dm.list_investigations()
+        assert dm.list_studies("inv_link") == ["study_1"]
+
+    def test_idempotent_re_registration(self, dm, tmp_path):
+        target = self._make_target(tmp_path)
+        first = dm.register_investigation_link("inv_link", str(target))
+        second = dm.register_investigation_link("inv_link", str(target))
+
+        assert first is not None
+        assert second == first
+
+    def test_refuses_real_directory_slot(self, dm, tmp_path):
+        target = self._make_target(tmp_path)
+        slot = dm.create_investigation_directory("inv_real")
+        (slot / "keep.txt").write_text("data", encoding="utf-8")
+
+        assert dm.register_investigation_link("inv_real", str(target)) is None
+        # Real data untouched, nothing linked through.
+        assert (slot / "keep.txt").exists()
+        assert not (slot / "studies").exists()
+
+    def test_refuses_link_to_different_target(self, dm, tmp_path):
+        target_a = self._make_target(tmp_path, "target_a")
+        target_b = self._make_target(tmp_path, "target_b")
+        assert dm.register_investigation_link("inv_link", str(target_a)) is not None
+
+        assert dm.register_investigation_link("inv_link", str(target_b)) is None
+        link = dm.get_investigation_path("inv_link")
+        assert Path(os.path.realpath(link)) == Path(os.path.realpath(target_a))
+
+    def test_refuses_invalid_id(self, dm, tmp_path):
+        target = self._make_target(tmp_path)
+        assert dm.register_investigation_link("../escape", str(target)) is None
+
+    def test_refuses_missing_target(self, dm, tmp_path):
+        assert dm.register_investigation_link("inv_link", str(tmp_path / "nope")) is None
+
+    def test_refuses_file_target(self, dm, tmp_path):
+        target_file = tmp_path / "target.txt"
+        target_file.write_text("x", encoding="utf-8")
+        assert dm.register_investigation_link("inv_link", str(target_file)) is None
+
+    def test_delete_investigation_removes_link_only(self, dm, tmp_path):
+        target = self._make_target(tmp_path)
+        link = dm.register_investigation_link("inv_link", str(target))
+        assert link is not None
+
+        assert dm.delete_investigation("inv_link") is True
+        # Link gone ...
+        assert not link.exists()
+        assert not link.is_symlink()
+        # ... but target data preserved.
+        assert (target / "studies" / "study_1" / "data.txt").read_text(encoding="utf-8") == "keep"

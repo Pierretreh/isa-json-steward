@@ -151,6 +151,18 @@ class TestStripHtml:
     def test_empty_string(self):
         assert strip_html("") == ""
 
+    def test_br_separated_condition_lines_stay_on_own_lines(self):
+        """Plate-map lines are ``<br>``-separated; the ELN importer relies on
+        one condition per output line."""
+        text = strip_html(
+            "<p>E4 (1) pVV024 40 uM + 32 uM Eylea + 2 uM PPEP1 + 10% gly<br>"
+            "F4 (2) pVV024 20 uM - diluted to VH</p>"
+        )
+        assert text.splitlines() == [
+            "E4 (1) pVV024 40 uM + 32 uM Eylea + 2 uM PPEP1 + 10% gly",
+            "F4 (2) pVV024 20 uM - diluted to VH",
+        ]
+
     def test_none_returns_empty(self):
         assert strip_html(None) == ""
 

@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import time
 import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import dataclass, field
@@ -27,12 +28,65 @@ from utils.config_loader import get_profile
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+
+def open_file_with_retry(
+    file_path: "str | Path",
+    mode: str = "rb",
+    retries: int = 3,
+    delay: float = 0.5,
+    **kwargs: Any,
+):
+    """
+    Open a file, retrying on ``PermissionError``.
+
+    NTFS reparse-point / antivirus locks can make a file briefly
+    unreadable; try opening it ``retries`` times with a short sleep
+    between attempts instead of failing the whole extraction.
+
+    Args:
+        file_path: Path to the file
+        mode: Open mode (default ``"rb"``)
+        retries: Number of attempts (>= 1)
+        delay: Base seconds to sleep between attempts (grows linearly)
+
+    Returns:
+        The opened file object (caller is responsible for closing it)
+
+    Raises:
+        PermissionError: if all attempts failed
+        OSError: on any other I/O error
+    """
+    last_err: Optional[Exception] = None
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            return open(file_path, mode, **kwargs)
+        except PermissionError as e:
+            last_err = e
+            if attempt < retries:
+                logger.warning(
+                    "PermissionError opening %s (attempt %d/%d), retrying: %s",
+                    file_path,
+                    attempt,
+                    retries,
+                    e,
+                )
+                time.sleep(delay * attempt)
+            else:
+                logger.error(
+                    "Giving up on opening %s after %d attempts: %s",
+                    file_path,
+                    retries,
+                    e,
+                )
+    raise last_err  # type: ignore[misc]
+
 # ---------------------------------------------------------------------------
 # Excel (XLSX/XLSM) structure helpers — shared single source of truth for
 # :meth:`MetadataExtractor.extract_excel_metadata` and
 # :meth:`FormatConverter.convert_excel_to_csv`
 # (see plans/xlsx-conversion-plan.md)
 # ---------------------------------------------------------------------------
+
 
 try:
     import openpyxl
@@ -253,7 +307,7 @@ def _detect_excel_format(file_path: str) -> str:
     if os.path.splitext(str(file_path))[1].lower() == ".xlsm":
         return "XLSM (ZIP-based)"
     try:
-        with open(file_path, "rb") as f:
+        with open_file_with_retry(file_path, "rb") as f:
             signature = f.read(4)
     except OSError:
         return "Unknown"
@@ -451,7 +505,7 @@ class MetadataExtractor:
             MD5 checksum as hex string
         """
         md5_hash = hashlib.md5()
-        with open(file_path, "rb") as f:
+        with open_file_with_retry(file_path, "rb") as f:
             for chunk in iter(lambda: f.read(4096), b""):
                 md5_hash.update(chunk)
         return md5_hash.hexdigest()
@@ -561,7 +615,7 @@ class MetadataExtractor:
             metadata["modified_date"] = str(stat_info.st_mtime)
 
             # Try to extract basic metadata using binary reading
-            with open(file_path, "rb") as f:
+            with open_file_with_retry(file_path, "rb") as f:
                 # Read first 1KB for basic info
                 header = f.read(1024)
                 metadata["header_preview"] = header.hex()[:200]  # First 100 bytes as hex
@@ -604,7 +658,7 @@ class MetadataExtractor:
             metadata["modified_date"] = str(stat_info.st_mtime)
 
             # Try to extract basic TIFF header info
-            with open(file_path, "rb") as f:
+            with open_file_with_retry(file_path, "rb") as f:
                 # Read TIFF header
                 header = f.read(8)
                 if header[:2] == b"II":
@@ -716,7 +770,7 @@ class MetadataExtractor:
             # '\x00' delimiter, which produced garbage. The FCS TEXT segment is a
             # delimiter-separated key/value list where the delimiter is the first
             # byte of the segment.
-            with open(file_path, "rb") as f:
+            with open_file_with_retry(file_path, "rb") as f:
                 raw = f.read()
             header = raw[:58]
             metadata["fcs_version"] = header[0:6].decode("ascii", errors="ignore").strip()
@@ -977,6 +1031,59 @@ class MetadataExtractor:
         )
         summary["file_count"] = len(fcs_files)
         summary["per_file"] = per_file
+
+        # Organism hints harvested from FCS file names AND subfolder names:
+        # Freiburg flow files are named after their tissue (``poriceRetina``
+        # / ``PorcineRetina`` -> porcine, ``MZ`` / ``HRMVEC`` -> human), and
+        # porcine experiments are often organised under subfolders named
+        # after the tissue (``Explant`` / ``Insert`` / ``Augenbecher`` /
+        # ``Retina`` -> porcine).  Callers (e.g. the ISA generator) can
+        # override the default "human" organism with this.
+        organism_hints: List[str] = []
+        porcine_tokens = ("porice", "porcine", "explant", "insert", "augenbecher")
+        human_tokens = ("mz", "hrmvec")
+
+        def _hint_for(name: str) -> Optional[str]:
+            n = name.lower()
+            if any(tok in n for tok in porcine_tokens):
+                return "porcine"
+            if any(tok in n for tok in human_tokens):
+                return "human"
+            return None
+
+        # Subfolder names first (they carry the strongest tissue signal for
+        # porcine experiments, e.g. "Explant" / "Insert" / "Retina").
+        try:
+            for sub in folder.iterdir():
+                if sub.is_dir():
+                    hint = _hint_for(sub.name)
+                    if hint and hint not in organism_hints:
+                        organism_hints.append(hint)
+        except OSError:
+            pass
+        # Then FCS file names.
+        for fp in fcs_files:
+            hint = _hint_for(fp.name)
+            if hint and hint not in organism_hints:
+                organism_hints.append(hint)
+        summary["organism_hints"] = organism_hints
+
+        # Condition strings harvested from FCS file names (the part after the
+        # date/donor prefix, e.g. "Sorafenib 10uM", "Sora 1 10min", "Controlle").
+        # These give downstream consumers the experimental conditions without
+        # re-parsing the rule engine.
+        condition_strings: List[str] = []
+        for fp in fcs_files:
+            stem = fp.stem
+            # Strip a leading "prefix_DATE_" block (e.g. "poriceRetina_JP_130125_").
+            m = re.match(r"^[^_]+_(?:[A-Za-z]{1,3}_)?\d{6}_(.*)$", stem)
+            cond = m.group(1).strip() if m else stem
+            # Trim a trailing "_Filter..." / "_Laenger..." analysis suffix.
+            cond = re.sub(r"[_\s](?:Filter|Laenger|laenger).*\Z", "", cond).strip()
+            if cond and cond not in condition_strings:
+                condition_strings.append(cond)
+        summary["condition_strings"] = condition_strings
+
         return summary
 
     def extract_excel_metadata(self, file_path: str) -> Dict[str, Any]:
@@ -1067,7 +1174,7 @@ class MetadataExtractor:
             metadata["modified_date"] = str(stat_info.st_mtime)
 
             # Read file as text (WSP files are XML-based)
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            with open_file_with_retry(file_path, "r", encoding="utf-8", errors="ignore") as f:
                 content = f.read()
 
                 # Look for common patterns

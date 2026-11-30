@@ -4,7 +4,9 @@ Unified file management for all study files organized by assay/process.
 """
 
 # Import utilities
+import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from PyQt6.QtCore import Qt
@@ -84,6 +86,17 @@ class FilesPage(ScrollablePage):
         filter_layout.addStretch()
 
         self.add_layout(filter_layout)
+
+        # Study file-set summary (original vs converted counts)
+        self.summary_label = QLabel("")
+        set_test_id(
+            self.summary_label,
+            "page.files.summaryLabel",
+            accessible_name="File set summary",
+        )
+        set_ui_role(self.summary_label, "muted")
+        self.summary_label.setWordWrap(True)
+        self.add_widget(self.summary_label)
 
         # Main splitter
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -250,6 +263,10 @@ class FilesPage(ScrollablePage):
         # Build ISA-JSON data file lookup
         self._build_isa_datafile_lookup()
 
+        # Add the physical file sets (files/original + files/converted) so the
+        # original/converted distinction is visible for converted datasets.
+        self.files.extend(self._collect_file_sets(investigation_id, study_id))
+
         # Populate tree
         self._populate_file_tree()
 
@@ -275,89 +292,319 @@ class FilesPage(ScrollablePage):
             logger.error(f"[FilesPage] Error building ISA-JSON lookup: {e}")
 
     def _populate_file_tree(self):
-        """Populate the file tree with current files."""
+        """Populate the file tree with current files.
+
+        Studies with canonical ``files/original/`` + ``files/converted/`` sets
+        (converted datasets such as inv_ukf) render as two file-set groups so
+        the original/converted distinction is visible; GUI-managed studies
+        keep the entity (assay/process) grouping.
+        """
         self.file_tree.clear()
 
         # Apply filters
         filter_type = self.filter_combo.currentText()
         search_text = self.search_edit.text().lower()
 
-        # Group files by entity (assay/process)
-        entity_groups = {}
-
-        for file_meta in self.files:
-            # Apply type filter
+        def _passes(file_meta: dict) -> bool:
             if filter_type != "All Files":
                 file_type = file_meta.get("file_type", "").lower()
                 if filter_type == "Images" and file_type != "image":
-                    continue
+                    return False
                 elif filter_type == "Data" and file_type != "data":
-                    continue
+                    return False
                 elif filter_type == "Sequencing" and file_type != "sequencing":
-                    continue
+                    return False
                 elif filter_type == "Reports" and file_type != "report":
+                    return False
+            if search_text:
+                filename = file_meta.get("original_filename", "").lower()
+                if search_text not in filename:
+                    return False
+            return True
+
+        fs_rows = [f for f in self.files if f.get("source") == "filesystem" and _passes(f)]
+        fs_names = {
+            f.get("original_filename", "") for f in self.files if f.get("source") == "filesystem"
+        }
+
+        if fs_names:
+            # File-set view: Original Files + Converted Files (+ anything the
+            # ISA-JSON references that has no physical counterpart on disk).
+            for set_key, label in (
+                ("original", "Original Files"),
+                ("converted", "Converted Files"),
+            ):
+                rows = [f for f in fs_rows if f.get("file_set") == set_key]
+                group_item = QTreeWidgetItem(self.file_tree)
+                group_item.setText(0, f"{label} ({len(rows)})")
+                group_item.setExpanded(True)
+                for file_meta in rows:
+                    self._add_file_item(group_item, file_meta)
+
+            extras = [
+                f
+                for f in self.files
+                if f.get("source") != "filesystem"
+                and f.get("original_filename", "") not in fs_names
+                and _passes(f)
+            ]
+            if extras:
+                group_item = QTreeWidgetItem(self.file_tree)
+                group_item.setText(0, f"Other Attached Files ({len(extras)})")
+                group_item.setExpanded(True)
+                for file_meta in extras:
+                    self._add_file_item(group_item, file_meta)
+        else:
+            # Group files by entity (assay/process) -- GUI-managed studies.
+            entity_groups = {}
+
+            for file_meta in self.files:
+                if not _passes(file_meta):
                     continue
 
-            # Apply search filter
-            filename = file_meta.get("original_filename", "").lower()
-            if search_text and search_text not in filename:
-                continue
+                entity_type = file_meta.get("entity_type", "unknown")
+                entity_id = file_meta.get("entity_id", "unknown")
+                entity_key = f"{entity_type}_{entity_id}"
 
-            # Group by entity
-            entity_type = file_meta.get("entity_type", "unknown")
-            entity_id = file_meta.get("entity_id", "unknown")
-            entity_key = f"{entity_type}_{entity_id}"
+                if entity_key not in entity_groups:
+                    entity_groups[entity_key] = []
 
-            if entity_key not in entity_groups:
-                entity_groups[entity_key] = []
+                entity_groups[entity_key].append(file_meta)
 
-            entity_groups[entity_key].append(file_meta)
+            # Create tree items
+            for entity_key, files in entity_groups.items():
+                entity_type, entity_id = entity_key.split("_", 1)
 
-        # Create tree items
-        for entity_key, files in entity_groups.items():
-            entity_type, entity_id = entity_key.split("_", 1)
+                # Create entity item
+                entity_item = QTreeWidgetItem(self.file_tree)
+                entity_item.setText(0, f"{entity_type.capitalize()}: {entity_id}")
+                entity_item.setExpanded(True)
 
-            # Create entity item
-            entity_item = QTreeWidgetItem(self.file_tree)
-            entity_item.setText(0, f"{entity_type.capitalize()}: {entity_id}")
-            entity_item.setExpanded(True)
+                # Add file items
+                for file_meta in files:
+                    self._add_file_item(entity_item, file_meta)
 
-            # Add file items
-            for file_meta in files:
-                file_item = QTreeWidgetItem(entity_item)
-                file_item.setText(0, file_meta.get("original_filename", ""))
-                file_item.setText(1, file_meta.get("file_type", "").capitalize())
-                file_item.setText(2, f"{file_meta.get('attachment_name', '')}")
-
-                # File size
-                size_bytes = file_meta.get("file_size_bytes", 0)
-                size_str = self._format_file_size(size_bytes)
-                file_item.setText(3, size_str)
-
-                # Conversion status
-                status = file_meta.get("conversion_status", "unknown")
-                if status == "completed":
-                    status_str = "✓ Converted"
-                    status_color = "#28a745"
-                elif status == "failed":
-                    status_str = "✗ Failed"
-                    status_color = "#dc3545"
-                elif status == "not_needed":
-                    status_str = "No conversion"
-                    status_color = "#6c757d"
-                else:
-                    status_str = status
-                    status_color = "#666"
-
-                file_item.setText(4, status_str)
-                file_item.setForeground(4, QColor(status_color))
-
-                # Store file metadata
-                file_item.setData(0, Qt.ItemDataRole.UserRole, file_meta)
-
-        # Update statistics
+        self._update_summary()
         self._update_statistics()
         self._update_action_states()
+
+    def _add_file_item(self, parent: QTreeWidgetItem, file_meta: dict) -> QTreeWidgetItem:
+        """Create one file row (columns: file, type, entity, size, status)."""
+        file_item = QTreeWidgetItem(parent)
+        file_item.setText(0, file_meta.get("original_filename", ""))
+        file_item.setText(1, file_meta.get("file_type", "").capitalize())
+        entity_text = file_meta.get("isa_link_text") or f"{file_meta.get('attachment_name', '')}"
+        file_item.setText(2, entity_text)
+
+        # File size
+        size_bytes = file_meta.get("file_size_bytes", 0)
+        size_str = self._format_file_size(size_bytes)
+        file_item.setText(3, size_str)
+
+        # Conversion status
+        file_set = file_meta.get("file_set", "")
+        if file_meta.get("is_sidecar"):
+            status_str = "Conversion metadata"
+            status_color = "#6c757d"
+        elif file_set == "original":
+            status_str = "Original"
+            status_color = "#6c757d"
+        elif file_set == "converted":
+            status_str = "✓ Converted"
+            status_color = "#28a745"
+        else:
+            status = file_meta.get("conversion_status", "unknown")
+            if status == "completed":
+                status_str = "✓ Converted"
+                status_color = "#28a745"
+            elif status == "failed":
+                status_str = "✗ Failed"
+                status_color = "#dc3545"
+            elif status == "not_needed":
+                status_str = "No conversion"
+                status_color = "#6c757d"
+            else:
+                status_str = status
+                status_color = "#666"
+
+        file_item.setText(4, status_str)
+        file_item.setForeground(4, QColor(status_color))
+
+        conversion_note = file_meta.get("conversion_note", "")
+        if conversion_note:
+            file_item.setToolTip(4, conversion_note)
+
+        # Store file metadata
+        file_item.setData(0, Qt.ItemDataRole.UserRole, file_meta)
+        return file_item
+
+    def _collect_file_sets(self, investigation_id: str, study_id: str) -> list:
+        """Scan the study's physical ``files/original`` + ``files/converted`` sets.
+
+        Converted datasets (e.g. inv_ukf) keep the two sets next to
+        study.json; the ISA-JSON dataFiles only reference the originals, so
+        the converted outputs and their ``*_metadata.json`` sidecars are
+        discovered here and cross-linked to assay/sample records by name.
+        """
+        try:
+            study_path = self.main_window.get_directory_manager().get_study_path(
+                investigation_id, study_id
+            )
+        except Exception:
+            return []
+
+        files_dir = study_path / "files"
+        if not files_dir.is_dir():
+            return []
+
+        rows = []
+        sidecar_links = self._converted_sidecar_links(files_dir / "converted")
+
+        for set_key in ("original", "converted"):
+            set_dir = files_dir / set_key
+            if not set_dir.is_dir():
+                continue
+            # rglob: inv_inm keeps attachment originals under
+            # files/original/attachments/, so a flat iterdir() reported
+            # "Original Files (0)" for every INM study.
+            for path in sorted(set_dir.rglob("*")):
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(set_dir).as_posix()
+                is_sidecar = set_key == "converted" and path.name.endswith("_metadata.json")
+                try:
+                    size = path.stat().st_size
+                    modified = datetime.fromtimestamp(path.stat().st_mtime).isoformat()
+                except OSError:
+                    size = 0
+                    modified = ""
+                row = {
+                    "source": "filesystem",
+                    "file_set": set_key,
+                    "is_sidecar": is_sidecar,
+                    "file_id": "",
+                    "entity_type": "file set",
+                    "entity_id": set_key,
+                    "attachment_name": f"files/{set_key}/{relative}",
+                    "original_filename": path.name,
+                    "file_type": (
+                        "data"
+                        if is_sidecar
+                        else self.file_manager._get_file_type_from_name(path.name) or "data"
+                    ),
+                    "original_path": f"{set_key}/{relative}",
+                    "converted_path": f"{set_key}/{relative}" if set_key == "converted" else "",
+                    "conversion_status": "completed" if set_key == "converted" else "not_needed",
+                    "file_size_bytes": size,
+                    "upload_date": modified,
+                }
+                if set_key == "converted":
+                    link = sidecar_links.get(path.name)
+                    if link:
+                        row["conversion_note"] = link.get("note", "")
+                        if link.get("source_name"):
+                            row["source_name"] = link["source_name"]
+                            # The source may be a nested attachment
+                            # ("attachments/x.xlsx") in inv_inm.
+                            row["isa_link_text"] = (
+                                self._isa_link_text(link["source_name"])
+                                or self._isa_link_text(
+                                    "attachments/" + link["source_name"]
+                                )
+                            )
+                else:
+                    # ISA dataFiles name the nested attachment path
+                    # ("attachments/x.xlsx"); fall back to the bare name for
+                    # flat datasets (inv_ukf).
+                    row["isa_link_text"] = (
+                        self._isa_link_text(relative)
+                        or self._isa_link_text(path.name)
+                    )
+                rows.append(row)
+
+        return rows
+
+    def _converted_sidecar_links(self, converted_dir: Path) -> dict:
+        """Map converted filenames to their source file + conversion note.
+
+        Each ``<base>_metadata.json`` sidecar describes the original
+        ``<base>.<ext>`` and names its ``conversion.output_file``.
+        """
+        links: dict = {}
+        if not converted_dir.is_dir():
+            return links
+
+        for sidecar in sorted(converted_dir.glob("*_metadata.json")):
+            try:
+                data = json.loads(sidecar.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            base = sidecar.name[: -len("_metadata.json")]
+            conv = data.get("conversion", {}) if isinstance(data, dict) else {}
+            ext = str(data.get("file_type", "") or "") if isinstance(data, dict) else ""
+            # The sidecar records the real source path; prefer its basename
+            # (file_type is a family such as "excel", not the extension).
+            source_file = str(data.get("source_file", "") or "")
+            source_name = (
+                Path(source_file).name
+                if source_file
+                else (f"{base}.{ext}" if ext else base)
+            )
+            note_bits = [
+                str(conv.get("note", "") or ""),
+                f"via {conv.get('library')}" if conv.get("library") else "",
+            ]
+            note = " - ".join(bit for bit in note_bits if bit)
+            # Excel sidecars name their CSV as ``csv_file``; other formats use
+            # ``output_file``.
+            for output_name in (
+                str(conv.get("output_file", "") or ""),
+                str(conv.get("csv_file", "") or ""),
+            ):
+                if output_name:
+                    links[output_name] = {"note": note, "source_name": source_name}
+            links[sidecar.name] = {
+                "note": f"Conversion metadata for {source_name}",
+                "source_name": source_name,
+            }
+
+        return links
+
+    def _isa_link_text(self, filename: str) -> str:
+        """Human summary of the ISA-JSON record a file is attached to."""
+        match = self._isa_datafiles_by_name.get(filename)
+        if not match or not self.preview_helper:
+            return ""
+        assay = match.get("assay", {})
+        datafile = match.get("datafile", {})
+        parts = []
+        assay_name = self.preview_helper._get_assay_display_name(assay)
+        if assay_name:
+            parts.append(f"assay: {assay_name}")
+        derived_from = self.preview_helper.get_comment_value(
+            datafile.get("comments", []), "derivedFromSample"
+        )
+        if derived_from and derived_from != "unassigned":
+            sample_name = self.preview_helper.resolve_material_name(derived_from)
+            parts.append(f"sample: {sample_name}")
+        return " | ".join(parts)
+
+    def _update_summary(self):
+        """Update the file-set summary label (original vs converted counts)."""
+        fs_rows = [f for f in self.files if f.get("source") == "filesystem"]
+        if fs_rows:
+            n_original = sum(1 for f in fs_rows if f.get("file_set") == "original")
+            n_converted = sum(1 for f in fs_rows if f.get("file_set") == "converted")
+            n_linked = sum(1 for f in fs_rows if f.get("isa_link_text"))
+            self.summary_label.setText(
+                f"{len(self.files)} files in this study - {n_original} original, "
+                f"{n_converted} converted (incl. conversion metadata), "
+                f"{n_linked} linked to assay records"
+            )
+        elif self.files:
+            self.summary_label.setText(f"{len(self.files)} attached files in this study")
+        else:
+            self.summary_label.setText("")
 
     def _format_file_size(self, size_bytes: int) -> str:
         """
@@ -454,6 +701,24 @@ class FilesPage(ScrollablePage):
                 f'<tr><td style="padding: 2px 8px 2px 0;">Uploaded:</td><td style="padding: 2px 0;">{ISAJsonPreviewHelper._escape(upload_date)}</td></tr>'  # noqa: E501
             )
 
+        # File-set rows (files/original + files/converted scans)
+        file_set = file_meta.get("file_set", "")
+        if file_set:
+            set_label = "Original file" if file_set == "original" else "Converted file"
+            if file_meta.get("is_sidecar"):
+                set_label = "Conversion metadata record"
+            html_parts.append(
+                f'<tr><td style="padding: 2px 8px 2px 0;">Set:</td><td style="padding: 2px 0;">{set_label}</td></tr>'  # noqa: E501
+            )
+        if file_meta.get("conversion_note"):
+            html_parts.append(
+                f'<tr><td style="padding: 2px 8px 2px 0;">Conversion:</td><td style="padding: 2px 0;">{ISAJsonPreviewHelper._escape(file_meta.get("conversion_note", ""))}</td></tr>'  # noqa: E501
+            )
+        if file_meta.get("source_name"):
+            html_parts.append(
+                f'<tr><td style="padding: 2px 8px 2px 0;">Converted from:</td><td style="padding: 2px 0;">{ISAJsonPreviewHelper._escape(file_meta.get("source_name", ""))}</td></tr>'  # noqa: E501
+            )
+
         # Conversion details
         if file_meta.get("converted_path"):
             html_parts.append(
@@ -466,8 +731,11 @@ class FilesPage(ScrollablePage):
                 f'<tr><td style="padding: 2px 8px 2px 0;">Conversion Status:</td><td style="padding: 2px 0;">{ISAJsonPreviewHelper._escape(file_meta.get("conversion_status", ""))}</td></tr>'  # noqa: E501
             )
 
-        # ISA-JSON metadata (from dataFiles in assay)
+        # ISA-JSON metadata (from dataFiles in assay); converted rows resolve
+        # through their source file name.
         isa_match = self._isa_datafiles_by_name.get(original_filename)
+        if not isa_match and file_meta.get("source_name"):
+            isa_match = self._isa_datafiles_by_name.get(file_meta["source_name"])
         if isa_match:
             isa_df = isa_match["datafile"]
             isa_assay = isa_match["assay"]
@@ -681,6 +949,21 @@ class FilesPage(ScrollablePage):
         """
         investigation_id = self.main_window.current_investigation or "inv_1"
         study_id = self.main_window.current_study
+
+        # File-set rows (physical files under files/original / files/converted)
+        # are removed from disk; metadata rows go through FileManager.
+        if file_meta.get("source") == "filesystem":
+            try:
+                study_path = self.main_window.get_directory_manager().get_study_path(
+                    investigation_id, study_id
+                )
+                target = study_path / "files" / file_meta.get("original_path", "")
+                if target.is_file():
+                    target.unlink()
+            except Exception as e:
+                logger.warning(f"Failed to delete file-set row: {e}")
+            return
+
         file_id = file_meta.get("file_id", "")
 
         result = self.file_manager.delete_file(investigation_id, study_id, file_id)

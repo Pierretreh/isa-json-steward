@@ -681,6 +681,37 @@ class TestLoadProcessSequenceShapes:
         manager = ProcessSequenceManager(study_data=study_data)
         assert [p["name"] for p in manager.get_processes()] == ["List Shape"]
 
+    def test_bare_study_dict_with_materials_and_protocols(self):
+        """inv_ukf-style bare study (no ``studies`` wrapper) loads fully."""
+        study_data = {
+            "identifier": "study_E1",
+            "materials": {
+                "sources": [{"@id": "#source/1", "name": "Source_muller_cell"}],
+                "samples": [{"@id": "#sample/1", "name": "Sample_One"}],
+                "otherMaterials": [],
+            },
+            "protocols": [
+                {"@id": "#protocol/sample collection", "name": "sample collection"}
+            ],
+            "processSequence": [
+                {
+                    "@id": "#process/sample_collection_1",
+                    "name": "sample_collection_1",
+                    "executesProtocol": {"@id": "sample collection"},
+                    "inputs": [{"@id": "#source/1"}],
+                    "outputs": [{"@id": "#sample/1"}],
+                    "parameterValues": [],
+                }
+            ],
+        }
+        manager = ProcessSequenceManager(study_data=study_data)
+
+        processes = manager.get_processes()
+        assert len(processes) == 1
+        assert processes[0]["name"] == "sample_collection_1"
+        assert manager.get_material_by_id("#source/1")["name"] == "Source_muller_cell"
+        assert [p["name"] for p in manager.protocols] == ["sample collection"]
+
     def test_empty_document_returns_no_processes(self):
         """A study with an empty processSequence yields zero processes."""
         study_data = {"studies": [{"processSequence": [], "protocols": []}]}

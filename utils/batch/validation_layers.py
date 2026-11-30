@@ -542,7 +542,13 @@ class SchemaLayer:
             return errors
 
         for i, study in enumerate(studies or []):
-            scope = f"study_{i}"
+            # Prefer the real study id over the positional "study_N" so
+            # warnings identify the study (Group-2 defect 12).
+            scope = (
+                str(study.get("identifier"))
+                if isinstance(study, dict) and study.get("identifier")
+                else f"study_{i}"
+            )
             if not isinstance(study, dict):
                 errors.append(f"{scope}: study must be an object, got {type(study).__name__}")
                 continue
@@ -849,11 +855,12 @@ class SemanticValidator:
         for i, study in enumerate(investigation.get("studies") or []):
             if not isinstance(study, dict):
                 continue
+            scope = str(study.get("identifier") or f"study_{i}")
             for name in ("submissionDate", "publicReleaseDate"):
                 if study.get(name) is not None and not _valid_iso_date(study.get(name)):
                     warnings.append(
                         f"invalid date '{study.get(name)}' "
-                        f"(expected YYYY-MM-DD) at study_{i}.{name}"
+                        f"(expected YYYY-MM-DD) at {scope}.{name}"
                     )
             for j, assay in enumerate(study.get("assays") or []):
                 if not isinstance(assay, dict):
@@ -863,7 +870,7 @@ class SemanticValidator:
                         if not _valid_iso_date(process.get("date")):
                             warnings.append(
                                 f"invalid date '{process.get('date')}' (expected YYYY-MM-DD) "
-                                f"at study_{i}_assay_{j}.processSequence[{k}].date"
+                                f"at {scope}_assay_{j}.processSequence[{k}].date"
                             )
         return warnings
 
@@ -958,60 +965,39 @@ class TemplateValidator:
             if study is None:
                 info.append(f"{exp_id}: no study found — template check skipped")
                 continue
-            assay = self._first_assay(study)
-            if assay is None:
+            # Lightweight study references carry no assays; resolve the full
+            # ``studies/<id>/study.json`` (defect S11) before reading them.
+            study = self._resolve_full_study(study, Path(investigation_path).parent)
+            assays = [a for a in (study.get("assays") or []) if isinstance(a, dict)]
+            if not assays:
                 info.append(f"{exp_id}: no assay found — template check skipped")
                 continue
-            template = index.get(template_name) or index.get(Path(template_name).stem)
-            if template is None:
+            default_template = index.get(template_name) or index.get(
+                Path(template_name).stem
+            )
+            if default_template is None:
                 info.append(
                     f"{exp_id}: template '{template_name}' not in templates root — "
                     "template check skipped"
                 )
                 continue
 
-            details["templates_checked"] += 1
-            for field_name in ("measurementType", "technologyType"):
-                expected = (template.get(field_name) or {}).get("termAccession")
-                actual = (assay.get(field_name) or {}).get("termAccession")
-                if expected and actual and str(expected) != str(actual):
-                    warnings.append(
-                        f"{exp_id}: {field_name} termAccession '{actual}' differs "
-                        f"from template '{expected}'"
+            # Validate EACH assay against ITS OWN template (Group-2 defect 13):
+            # a study can carry fluorescence + microscopy + documentation, and
+            # comparing them all to the study-level (first-assay) template
+            # produced false parameter/attachment warnings.
+            for assay in assays:
+                template = self._template_for_assay(assay, index, default_template)
+                if template is None:
+                    info.append(
+                        f"{exp_id}: no template for assay "
+                        f"'{self._assay_type_key(assay) or '?'}' — skipped"
                     )
-
-            present_names = {n.lower() for n in self._assay_parameter_names(assay)}
-            for param in template.get("parameters") or []:
-                pname = str(param.get("name") or "").strip()
-                if not pname:
                     continue
-                if pname.lower() not in present_names:
-                    warnings.append(f"{exp_id}: template parameter '{pname}' not present in assay")
-                    continue
-                unit_accession = (param.get("unit") or {}).get("termAccession")
-                if not unit_accession:
-                    continue
-                match = self._find_parameter_value(assay, pname)
-                pv_unit = ((match or {}).get("value") or {}).get("unit") or {}
-                pv_accession = pv_unit.get("termAccession")
-                if pv_accession and str(pv_accession) != str(unit_accession):
-                    warnings.append(
-                        f"{exp_id}: unit accession '{pv_accession}' for '{pname}' differs "
-                        f"from template '{unit_accession}'"
-                    )
-
-            data_file_names = self._assay_data_file_names(assay)
-            for attachment in template.get("expectedAttachments") or []:
-                if not attachment.get("required"):
-                    continue
-                allowed = [str(e).lower() for e in attachment.get("allowedExtensions") or []]
-                if allowed and not any(
-                    name.lower().endswith(ext) for name in data_file_names for ext in allowed
-                ):
-                    warnings.append(
-                        f"{exp_id}: required attachment '{attachment.get('name', '?')}' "
-                        f"(extensions {allowed}) not found among assay data files"
-                    )
+                details["templates_checked"] += 1
+                warnings.extend(
+                    self._assay_template_warnings(exp_id, assay, template)
+                )
         return _make_result(
             self.layer, self.name, blocking=False, warnings=warnings, info=info, details=details
         )
@@ -1036,9 +1022,41 @@ class TemplateValidator:
         return index
 
     @staticmethod
+    def _resolve_full_study(
+        study: Dict[str, Any], investigation_dir: Path
+    ) -> Dict[str, Any]:
+        """Load ``studies/<id>/study.json`` for a lightweight study stub."""
+        full_fields = ("assays", "materials", "protocols", "processSequence")
+        if any(field in study for field in full_fields):
+            return study
+        study_id = study.get("identifier") or study.get("@id", "")
+        candidates = []
+        filename = study.get("filename", "")
+        if filename:
+            candidates.append(Path(filename))
+        if study_id:
+            candidates.append(Path("studies") / study_id / "study.json")
+        for candidate in candidates:
+            study_file = (investigation_dir / candidate).resolve()
+            if study_file.is_file():
+                try:
+                    with open(study_file, "r", encoding="utf-8") as handle:
+                        full_study = json.load(handle)
+                except (OSError, json.JSONDecodeError):
+                    return study
+                if isinstance(full_study, dict):
+                    return full_study
+        return study
+
+    @staticmethod
     def _find_study(studies: List[Dict[str, Any]], exp_id: str) -> Optional[Dict[str, Any]]:
+        # The study identifier is prefixed ("study_E10") while the classifier's
+        # exp_id is bare ("E10"); match both forms (Group 10 defect 7) so the
+        # template check is not skipped for every experiment.
+        candidate_ids = {exp_id, f"study_{exp_id}"}
         for study in studies:
-            if str(study.get("identifier") or "") == exp_id:
+            ident = str(study.get("identifier") or "")
+            if ident in candidate_ids:
                 return study
         for study in studies:
             for assay in study.get("assays") or []:
@@ -1095,6 +1113,100 @@ class TemplateValidator:
                 if name:
                     names.append(str(name))
         return names
+
+    @staticmethod
+    def _assay_type_key(assay: Dict[str, Any]) -> str:
+        """Return an assay's type key (``Experiment Type`` comment or MIME)."""
+        for comment in assay.get("comments") or []:
+            if (
+                isinstance(comment, dict)
+                and comment.get("name") in ("Experiment Type", "Assay type")
+                and comment.get("value")
+            ):
+                return str(comment["value"])
+        return str((assay.get("measurementType") or {}).get("annotationValue") or "")
+
+    @classmethod
+    def _template_for_assay(
+        cls,
+        assay: Dict[str, Any],
+        index: Dict[str, Dict[str, Any]],
+        default: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Resolve the template that belongs to *assay* (not the study's first).
+
+        Tries the assay type key against the template stems
+        (``fluorescence`` -> ``fluorescence_assay``), then matches the
+        measurement-type accession, finally falls back to the study template.
+        """
+        key = cls._assay_type_key(assay).strip().lower().replace(" ", "_")
+        if key:
+            for candidate in (f"{key}_assay", key):
+                if candidate in index:
+                    return index[candidate]
+        accession = (assay.get("measurementType") or {}).get("termAccession")
+        if accession:
+            for template in index.values():
+                if (
+                    (template.get("measurementType") or {}).get("termAccession")
+                    == accession
+                ):
+                    return template
+        return default
+
+    @classmethod
+    def _assay_template_warnings(
+        cls,
+        exp_id: str,
+        assay: Dict[str, Any],
+        template: Dict[str, Any],
+    ) -> List[str]:
+        """Return template-compliance warnings for ONE assay."""
+        warnings: List[str] = []
+        for field_name in ("measurementType", "technologyType"):
+            expected = (template.get(field_name) or {}).get("termAccession")
+            actual = (assay.get(field_name) or {}).get("termAccession")
+            if expected and actual and str(expected) != str(actual):
+                warnings.append(
+                    f"{exp_id}: {field_name} termAccession '{actual}' differs "
+                    f"from template '{expected}'"
+                )
+
+        present_names = {n.lower() for n in cls._assay_parameter_names(assay)}
+        for param in template.get("parameters") or []:
+            pname = str(param.get("name") or "").strip()
+            if not pname:
+                continue
+            if pname.lower() not in present_names:
+                warnings.append(
+                    f"{exp_id}: template parameter '{pname}' not present in assay"
+                )
+                continue
+            unit_accession = (param.get("unit") or {}).get("termAccession")
+            if not unit_accession:
+                continue
+            match = cls._find_parameter_value(assay, pname)
+            pv_unit = ((match or {}).get("value") or {}).get("unit") or {}
+            pv_accession = pv_unit.get("termAccession")
+            if pv_accession and str(pv_accession) != str(unit_accession):
+                warnings.append(
+                    f"{exp_id}: unit accession '{pv_accession}' for '{pname}' differs "
+                    f"from template '{unit_accession}'"
+                )
+
+        data_file_names = cls._assay_data_file_names(assay)
+        for attachment in template.get("expectedAttachments") or []:
+            if not attachment.get("required"):
+                continue
+            allowed = [str(e).lower() for e in attachment.get("allowedExtensions") or []]
+            if allowed and not any(
+                name.lower().endswith(ext) for name in data_file_names for ext in allowed
+            ):
+                warnings.append(
+                    f"{exp_id}: required attachment '{attachment.get('name', '?')}' "
+                    f"(extensions {allowed}) not found among assay data files"
+                )
+        return warnings
 
 
 class ShaclValidator:

@@ -18,6 +18,7 @@ It can be run from the command line::
 import argparse
 import json
 import logging
+import sys
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -26,7 +27,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from utils.batch.experiment_classifier import ExperimentClassifier
 from utils.batch.file_organizer import FileOrganizer
-from utils.batch.folder_scanner import FolderMetadata, FolderScanner
+from utils.batch.folder_scanner import (
+    FolderMetadata,
+    FolderScanner,
+    FolderSelectionError,
+    resolve_folder_selection,
+)
 from utils.batch.format_converter import ConversionResult, FormatConverter
 from utils.batch.isa_json_generator import ISAJsonGenerator
 from utils.batch.metadata_extractor import MetadataExtractor
@@ -49,6 +55,10 @@ class BatchProcessingResult:
     failed_conversions: int
     validation_passed: bool
     processing_time_seconds: float
+    # Whether the Stage-7 validation actually ran.  ``validation_passed``
+    # defaults to True so that a SKIPPED validation does not masquerade as
+    # a PASSED one in the processing report / summary.
+    validation_ran: bool = False
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     info: List[str] = field(default_factory=list)
@@ -58,6 +68,10 @@ class BatchProcessingResult:
     # Structured per-layer validation outcome (additive, backward-compatible:
     # None when validation was skipped or an older code path produced the result).
     validation_report: Optional[Dict[str, Any]] = None
+    # GAP-3: folder-selection traceability (additive, backward-compatible:
+    # empty lists when no --folders/--exclude-folders selection was made).
+    selected_folders: List[str] = field(default_factory=list)
+    unknown_folders: List[str] = field(default_factory=list)
 
 
 class BatchProcessor:
@@ -68,6 +82,10 @@ class BatchProcessor:
         investigation_id: str = "inv_default",
         inv_inm_path: Optional[str] = None,
         templates_root: Optional[str] = None,
+        investigation_title: Optional[str] = None,
+        investigation_description: Optional[str] = None,
+        investigation_partner: Optional[str] = None,
+        experiment_pattern: Optional[str] = None,
     ):
         """
         Initialize the batch processor.
@@ -79,9 +97,22 @@ class BatchProcessor:
                 profile's ``templates/assay_templates``). When provided, the
                 classifier and ISA-JSON generator resolve templates from the
                 profile; otherwise the built-in default location is used.
+            investigation_title: Optional investigation title override (the
+                default is ``"{investigation_id} Investigation"``).
+            investigation_description: Optional investigation-description
+                override.
+            investigation_partner: Optional partner label written into the
+                investigation comments (``Partner: …``).
+            experiment_pattern: Optional experiment-folder name pattern
+                override, threaded into :class:`FolderScanner` (default: the
+                profile's ``experiment_folder.pattern``, ``^E(\\d+)``).
         """
         self.investigation_id = investigation_id
         self.inv_inm_path = inv_inm_path
+        self.investigation_title = investigation_title
+        self.investigation_description = investigation_description
+        self.investigation_partner = investigation_partner
+        self.experiment_pattern = experiment_pattern
         self.logger = logging.getLogger(__name__)
 
         # Initialize components
@@ -105,6 +136,8 @@ class BatchProcessor:
         cancel_event: Optional[threading.Event] = None,
         validation_layers: Optional[Any] = None,
         enable_ols: bool = False,
+        folder_names: Optional[List[str]] = None,
+        exclude_folder_names: Optional[List[str]] = None,
     ) -> BatchProcessingResult:
         """
         Process a batch of experiment folders.
@@ -128,6 +161,9 @@ class BatchProcessor:
                 OLS is only run when this is true *and* ``ols`` is present in
                 ``validation_layers`` (or the default set is requested with
                 ``enable_ols=True``).
+            folder_names: Optional folder-selection inclusion specs (GAP-3;
+                exact folder name or the pattern's capture-group id).
+            exclude_folder_names: Optional folder-selection exclusion specs.
 
         Returns:
             BatchProcessingResult object
@@ -151,9 +187,38 @@ class BatchProcessor:
             self.logger.info("Step 1: Scanning experiment folders")
             self.logger.info("=" * 60)
 
-            scanner = FolderScanner(data_root)
+            scanner = FolderScanner(data_root, experiment_pattern=self.experiment_pattern)
             self.scanner = scanner
-            experiments = scanner.scan_experiments()
+            selected_folder_names: List[str] = []
+            if folder_names or exclude_folder_names:
+                # GAP-3: folder selection.  Unknown specs raise
+                # FolderSelectionError here (Stage 1) so that NOTHING is
+                # converted — the error is surfaced with closest matches.
+                try:
+                    experiments = scanner.scan_experiments(
+                        folder_names=folder_names,
+                        exclude_folder_names=exclude_folder_names,
+                    )
+                except FolderSelectionError as exc:
+                    result.unknown_folders = list(exc.unknown)
+                    for name in exc.unknown:
+                        suggestions = exc.suggestions.get(name) or []
+                        self.logger.error(
+                            "Unknown experiment folder: %s (closest matches: %s)",
+                            name,
+                            ", ".join(suggestions) if suggestions else "none",
+                        )
+                    result.errors.append(
+                        f"Unknown experiment folder(s): {', '.join(exc.unknown)} "
+                        f"(closest matches: "
+                        f"{', '.join(s for n in exc.unknown for s in exc.suggestions.get(n, []))})"
+                    )
+                    result.errors.append("No experiment folders were converted.")
+                    return result
+                selected_folder_names = [exp.experiment_name for exp in experiments]
+                result.selected_folders = selected_folder_names
+            else:
+                experiments = scanner.scan_experiments()
             result.total_experiments = len(experiments)
             result.info.append(f"Found {len(experiments)} experiment folders")
 
@@ -195,7 +260,9 @@ class BatchProcessor:
                 self.logger.info("Step 4: Converting file formats")
                 self.logger.info("=" * 60)
 
-                conversion_results = self._convert_files(data_root, output_dir)
+                conversion_results = self._convert_files(
+                    data_root, output_dir, include_folders=selected_folder_names
+                )
                 result.converted_files = len([r for r in conversion_results if r.success])
                 result.failed_conversions = len([r for r in conversion_results if not r.success])
                 result.info.append(f"  Total files: {len(conversion_results)}")
@@ -212,11 +279,21 @@ class BatchProcessor:
             self.logger.info("Step 5: Generating ISA-JSON (per-experiment studies)")
             self.logger.info("=" * 60)
 
+            # Investigation metadata: explicit CLI/API values win over the
+            # historical ``"{id} Investigation"`` defaults.  The optional
+            # partner label is consumed by the generator's investigation
+            # comments (``Partner: …``).
+            self.isa_generator.investigation_partner = self.investigation_partner
             investigation = self.isa_generator.generate_investigation(
                 experiments=experiments,
                 investigation_id=self.investigation_id,
-                investigation_title=f"{self.investigation_id} Investigation",
-                investigation_description=f"Investigation for {self.investigation_id}",
+                investigation_title=(
+                    self.investigation_title or f"{self.investigation_id} Investigation"
+                ),
+                investigation_description=(
+                    self.investigation_description
+                    or f"Investigation for {self.investigation_id}"
+                ),
             )
 
             # Use lightweight investigation dict (study references only)
@@ -253,15 +330,15 @@ class BatchProcessor:
                 conversion_results, output_dir, full_investigation_dict, data_root=data_root
             )
 
-            # Organize metadata files
-            if conversion_results:
-                self.file_organizer.organize_metadata_files(conversion_results, output_dir)
-
             # Create directory manifest
             manifest = self.file_organizer.create_directory_manifest(inv_path)
             result.info.append(f"Organized files to {inv_path}")
             result.info.append(f"Total files: {manifest['file_count']}")
             result.info.append(f"Total size: {manifest['total_size_bytes'] / (1024*1024):.2f} MB")
+
+            # GAP-7: auto-link the batch output into the investigations root
+            # (see _register_investigation_link).
+            self._register_investigation_link(inv_path, result)
 
             if self._check_cancel(result, cancel_event):
                 return result
@@ -274,9 +351,15 @@ class BatchProcessor:
                 self.logger.info("\n" + "=" * 60)
                 self.logger.info("Step 7: Validating results")
                 self.logger.info("=" * 60)
+                result.validation_ran = True
 
+                # DEFECT-1: organize_investigation() returns the investigation
+                # DIRECTORY; the validators need the JSON FILE inside it
+                # ({inv_id}.json).  Resolve it here — the manifest above keeps
+                # using the directory.
+                investigation_file = self._resolve_investigation_file(inv_path)
                 validation_results, validation_report_dict = self._validate_results(
-                    inv_path,
+                    investigation_file,
                     validation_layers=validation_layers,
                     enable_ols=enable_ols,
                     classifications=result.classifications,
@@ -297,21 +380,88 @@ class BatchProcessor:
             # Calculate success rate
             result.successful_experiments = result.total_experiments - result.failed_experiments
 
-            # Save processing report
-            self._save_processing_report(result, output_dir)
-
         except Exception as e:
             result.errors.append(f"Batch processing failed: {e}")
             self.logger.error(f"Batch processing error: {e}", exc_info=True)
 
-        # Calculate processing time
-        end_time = datetime.now()
-        result.processing_time_seconds = (end_time - start_time).total_seconds()
+        finally:
+            # Calculate processing time
+            end_time = datetime.now()
+            result.processing_time_seconds = (end_time - start_time).total_seconds()
+
+            # Save processing report — ALWAYS written (even when a stage
+            # crashed), so the run outcome is inspectable after the fact.
+            try:
+                self._save_processing_report(result, output_dir)
+            except Exception as report_err:  # noqa: BLE001 - report must never mask the run result
+                self.logger.error(f"Could not save processing report: {report_err}", exc_info=True)
 
         # Log summary
         self._log_summary(result)
 
         return result
+
+    def _resolve_investigation_file(self, investigation_path: str) -> str:
+        """Resolve an investigation path to its ISA-JSON file.
+
+        ``FileOrganizer.organize_investigation`` returns the investigation
+        *directory*; the validators (``ISAJsonValidator`` / ``DataFileValidator``)
+        must ``open()`` the JSON file inside it.  Resolution order for a
+        directory: ``{investigation_id}.json``, then ``investigation.json``,
+        then the first sorted ``*.json``.  File paths pass through unchanged;
+        unresolvable input is returned as-is (the validators then report a
+        clean "file not found" instead of a ``PermissionError``).
+        """
+        path = Path(investigation_path)
+        if path.is_file():
+            return investigation_path
+        if path.is_dir():
+            for candidate in (
+                path / f"{self.investigation_id}.json",
+                path / "investigation.json",
+            ):
+                if candidate.is_file():
+                    return str(candidate)
+            json_files = sorted(path.glob("*.json"))
+            if json_files:
+                return str(json_files[0])
+        return investigation_path
+
+    def _register_investigation_link(self, inv_path: str, result: BatchProcessingResult) -> None:
+        """GAP-7: auto-link the batch output into the investigations root.
+
+        When the organized output lands OUTSIDE
+        ``DirectoryManager().get_investigations_root()``, register it via
+        ``register_investigation_link()`` so ``DirectoryManager``-based
+        consumers (``list_investigations()``, the GUI pages) can see
+        investigations created by the batch pipeline.  Non-fatal: any
+        failure is recorded in ``result.warnings`` and never breaks the run.
+        Skipped when ``inv_path`` does not exist.
+
+        Args:
+            inv_path: The organized investigation output directory.
+            result: The in-progress result object (annotated on success/failure).
+        """
+        inv_out = Path(inv_path)
+        if not inv_out.exists():
+            self.logger.warning(
+                f"Investigation output path missing, skipping link registration: {inv_out}"
+            )
+            return
+        try:
+            from utils.directory_manager import DirectoryManager
+
+            dm = DirectoryManager()
+            inv_root = Path(dm.get_investigations_root()).resolve()
+            inv_out = inv_out.resolve()
+            if inv_root not in inv_out.parents:
+                linked = dm.register_investigation_link(self.investigation_id, str(inv_out))
+                if linked is not None:
+                    result.info.append(
+                        f"Registered investigation link: {linked}"
+                    )
+        except Exception as e:  # noqa: BLE001 - link registration must never break the run
+            result.warnings.append(f"Could not register investigation link: {e}")
 
     def _check_cancel(self, result: BatchProcessingResult, cancel_event) -> bool:
         """Check the optional cancel event between pipeline stages.
@@ -383,19 +533,29 @@ class BatchProcessor:
 
         return results
 
-    def _convert_files(self, data_root: str, output_dir: str) -> List[ConversionResult]:
+    def _convert_files(
+        self,
+        data_root: str,
+        output_dir: str,
+        include_folders: Optional[List[str]] = None,
+    ) -> List[ConversionResult]:
         """
         Convert all files in the data root.
 
         Args:
             data_root: Root directory containing files
             output_dir: Output directory for converted files
+            include_folders: Optional folder names (relative to ``data_root``)
+                restricting the conversion scope (GAP-3).  ``None``/empty =
+                convert the whole data root (current behavior).
 
         Returns:
             List of conversion results
         """
         conversion_dir = f"{output_dir}/converted"
-        conversion_results = self.format_converter.batch_convert_folder(data_root, conversion_dir)
+        conversion_results = self.format_converter.batch_convert_folder(
+            data_root, conversion_dir, include_folders=include_folders
+        )
 
         _results = {  # noqa: F841
             "info": [
@@ -542,9 +702,23 @@ class BatchProcessor:
             result: Batch processing result
             output_dir: Output directory
         """
+        run_study_ids = sorted(
+            {
+                key if str(key).startswith("study_") else f"study_{key}"
+                for key in (result.classifications or {})
+            }
+        )
         report = {
             "processing_date": datetime.now().isoformat(),
             "investigation_id": self.investigation_id,
+            # The report describes THIS run; the cumulative block describes
+            # what is now on disk (Group-2 defect 12: the per-run manifest was
+            # mistaken for the investigation's totals).
+            "run_scope": "incremental",
+            "run_study_ids": run_study_ids,
+            "cumulative": self._cumulative_totals(
+                Path(output_dir) / self.investigation_id
+            ),
             "summary": {
                 "total_experiments": result.total_experiments,
                 "successful_experiments": result.successful_experiments,
@@ -553,6 +727,7 @@ class BatchProcessor:
                 "converted_files": result.converted_files,
                 "failed_conversions": result.failed_conversions,
                 "validation_passed": result.validation_passed,
+                "validation_ran": result.validation_ran,
                 "processing_time_seconds": result.processing_time_seconds,
             },
             "errors": result.errors,
@@ -571,6 +746,49 @@ class BatchProcessor:
 
         self.logger.info(f"Saved processing report to {report_path}")
 
+    @staticmethod
+    def _cumulative_totals(investigation_dir: Path) -> Dict[str, Any]:
+        """Return on-disk investigation totals (all studies, not just this run)."""
+        totals: Dict[str, Any] = {
+            "studies": 0,
+            "samples": 0,
+            "assays": 0,
+            "data_files": 0,
+            "attachments_copied": 0,
+            "study_ids": [],
+        }
+        studies_dir = Path(investigation_dir) / "studies"
+        if not studies_dir.is_dir():
+            return totals
+        for study_file in sorted(studies_dir.glob("*/study.json")):
+            try:
+                with open(study_file, "r", encoding="utf-8") as handle:
+                    study = json.load(handle)
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(study, dict):
+                continue
+            study_id = str(study.get("identifier") or study_file.parent.name)
+            totals["study_ids"].append(study_id)
+            totals["studies"] += 1
+            totals["samples"] += len(
+                (study.get("materials") or {}).get("samples") or []
+            )
+            totals["assays"] += len(study.get("assays") or [])
+            for assay in study.get("assays") or []:
+                totals["data_files"] += len(assay.get("dataFiles") or [])
+            ledger = study_file.parent / "eln" / "attachment_ledger.json"
+            if ledger.is_file():
+                try:
+                    with open(ledger, "r", encoding="utf-8") as handle:
+                        ledger_data = json.load(handle)
+                except (OSError, json.JSONDecodeError):
+                    ledger_data = {}
+                totals["attachments_copied"] += len(
+                    ledger_data.get("copied") or []
+                )
+        return totals
+
     def _log_summary(self, result: BatchProcessingResult):
         """
         Log a summary of the batch processing.
@@ -587,7 +805,10 @@ class BatchProcessor:
         self.logger.info(f"Total files: {result.total_files}")
         self.logger.info(f"Converted files: {result.converted_files}")
         self.logger.info(f"Failed conversions: {result.failed_conversions}")
-        self.logger.info(f"Validation: {'PASSED' if result.validation_passed else 'FAILED'}")
+        if result.validation_ran:
+            self.logger.info(f"Validation: {'PASSED' if result.validation_passed else 'FAILED'}")
+        else:
+            self.logger.info("Validation: SKIPPED")
         self.logger.info(f"Processing time: {result.processing_time_seconds:.2f} seconds")
 
         if result.errors:
@@ -642,6 +863,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Investigation identifier (default: from the profile's investigation defaults)",
     )
     parser.add_argument(
+        "--investigation-title",
+        default=None,
+        help="Investigation title (default: '<investigation-id> Investigation')",
+    )
+    parser.add_argument(
+        "--investigation-description",
+        default=None,
+        help="Investigation description (default: 'Investigation for <investigation-id>')",
+    )
+    parser.add_argument(
+        "--partner",
+        default=None,
+        help="Partner label written to the investigation comments ('Partner: …')",
+    )
+    parser.add_argument(
+        "--experiment-pattern",
+        default=None,
+        metavar="REGEX",
+        help=(
+            "Experiment-folder name regex override (default: the profile's "
+            "experiment_folder.pattern, e.g. ^E(\\d+)). Use ^(INM\\d+) for "
+            "materialized ELN record folders."
+        ),
+    )
+    parser.add_argument(
         "--inv-inm-path",
         default=None,
         help="Optional path to an existing investigation for material references",
@@ -655,6 +901,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--skip-validation",
         action="store_true",
         help="Skip the validation stage",
+    )
+    parser.add_argument(
+        "--folders",
+        nargs="+",
+        default=None,
+        metavar="FOLDER",
+        help=(
+            "Process ONLY these experiment folders (case-insensitive exact "
+            "folder name, or E-number like E105 matching the experiment id). "
+            "Unknown names abort with closest matches and nothing is converted."
+        ),
+    )
+    parser.add_argument(
+        "--exclude-folders",
+        nargs="+",
+        default=None,
+        metavar="FOLDER",
+        help="Exclude these experiment folders (same matching rules as --folders).",
     )
     parser.add_argument(
         "--validation-layers",
@@ -679,6 +943,42 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _console_safe(text: str) -> str:
+    """Replace console-unsafe characters so ``print`` cannot raise.
+
+    DEFECT-2: on a cp1252 console, printing ``✓``/``✗`` raises
+    ``UnicodeEncodeError`` after a successful run.  The helper inspects the
+    live ``sys.stdout`` encoding (fallback: utf-8) and only rewrites the
+    text when it actually cannot be encoded:
+    ``✓`` → ``[OK]``, ``✗`` → ``[FAIL]``, ``—`` → ``-``, ``·`` → ``,``.
+    """
+    stream = sys.stdout
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+        return text
+    except (UnicodeEncodeError, LookupError, AttributeError):
+        return (
+            text.replace("\u2713", "[OK]")
+            .replace("\u2717", "[FAIL]")
+            .replace("\u2014", "-")
+            .replace("\u00b7", ",")
+        )
+
+
+def _harden_console_streams() -> None:
+    """Best-effort switch of stdout/stderr to UTF-8 (non-fatal).
+
+    Hardening for DEFECT-2: after this, untranslatable characters are
+    replaced instead of raising ``UnicodeEncodeError`` on ``print``.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001 - reconfigure is optional hardening
+            pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """Run the batch processor CLI.
 
@@ -688,11 +988,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     Returns:
         Process exit code: 0 on success, 1 otherwise.
     """
-    import sys
-
     from utils.config_loader import ProfileConfigError, get_profile, set_profile
 
     args = build_arg_parser().parse_args(argv)
+
+    # DEFECT-2 hardening: keep banner prints from crashing on cp1252 consoles.
+    _harden_console_streams()
 
     # Activate the profile (defaults to the built-in profile when omitted).
     profile = set_profile(args.profile) if args.profile else get_profile()
@@ -707,6 +1008,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     inv_id = args.investigation_id or defaults.get("investigation_id", "inv_default")
     templates_root = str(profile.get_templates_root() / "assay_templates")
+    experiment_pattern = args.experiment_pattern or None
 
     processor_name = defaults.get("processor_name", "ISA-JSON Data Steward")
 
@@ -715,6 +1017,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     print("=" * 60)
     print(f"Data root:          {args.data_root}")
     print(f"Output directory:   {args.output_dir}")
+    print(f"Investigation:      {inv_id}")
+    if args.investigation_title:
+        print(f"Investigation title:{args.investigation_title}")
+    if args.partner:
+        print(f"Partner:            {args.partner}")
+    if experiment_pattern:
+        print(f"Experiment pattern: {experiment_pattern}")
     print(f"Profile:            {profile.get_config_dir()}")
     print(f"Templates:          {templates_root}")
     print(f"Skip conversion:    {args.skip_conversion}")
@@ -725,13 +1034,55 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("Enable OLS (opt):   True (optional, network-dependent)")
     if args.inv_inm_path:
         print(f"inv_inm path:       {args.inv_inm_path}")
+    if args.folders:
+        print(f"Folders:            {', '.join(args.folders)}")
+    if args.exclude_folders:
+        print(f"Exclude folders:    {', '.join(args.exclude_folders)}")
     print("=" * 60)
     print()
+
+    # GAP-3 pre-flight: resolve the folder selection BEFORE any stage runs so
+    # an unknown/typo'd name aborts with closest matches and nothing converts.
+    if args.folders or args.exclude_folders:
+        try:
+            selected, unknown, suggestions = resolve_folder_selection(
+                args.data_root,
+                experiment_pattern or profile.get_experiment_folder_pattern()[0],
+                folder_names=args.folders,
+                exclude_folder_names=args.exclude_folders,
+            )
+            if unknown:
+                # resolve_folder_selection returns unknown specs instead of
+                # raising; fold them into the FolderSelectionError handler
+                # below so the pre-flight aborts BEFORE any stage runs
+                # (GAP-3 contract).
+                raise FolderSelectionError(unknown, suggestions)
+        except FolderSelectionError as exc:
+            for name in exc.unknown:
+                matches = exc.suggestions.get(name) or []
+                print(
+                    f"Unknown experiment folder: {name} "
+                    f"(closest matches: {', '.join(matches) if matches else 'none'})",
+                    file=sys.stderr,
+                )
+            print(
+                "Selection failed - no experiment folders were converted.",
+                file=sys.stderr,
+            )
+            return 1
+        print(
+            f"Folder selection:   {len(selected)} folder(s) -> "
+            + ", ".join(p.name for p in selected)
+        )
 
     processor = BatchProcessor(
         investigation_id=inv_id,
         inv_inm_path=args.inv_inm_path,
         templates_root=templates_root,
+        investigation_title=args.investigation_title,
+        investigation_description=args.investigation_description,
+        investigation_partner=args.partner,
+        experiment_pattern=experiment_pattern,
     )
 
     # Parse and validate the optional layer selection (argparse error on unknown names).
@@ -748,16 +1099,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         skip_validation=args.skip_validation,
         validation_layers=validation_layers,
         enable_ols=args.enable_ols,
+        folder_names=args.folders,
+        exclude_folder_names=args.exclude_folders,
     )
 
     if result.validation_passed and result.failed_experiments == 0 and not result.errors:
-        print("\n✓ Batch processing completed successfully!")
+        print("\n" + _console_safe("✓ Batch processing completed successfully!"))
         return 0
-    print("\n✗ Batch processing completed with errors!")
+    print("\n" + _console_safe("✗ Batch processing completed with errors!"))
     return 1
 
 
 if __name__ == "__main__":
-    import sys
-
     sys.exit(main())

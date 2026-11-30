@@ -11,7 +11,9 @@ import json
 import logging
 import os
 import re
+import shutil
 import struct
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -49,6 +51,57 @@ class FormatConverter:
         self.preserve_originals = preserve_originals
         self.metadata_extractor = MetadataExtractor()
         self.logger = logging.getLogger(__name__)
+
+    def _copy_with_retry(
+        self,
+        source: "Path | str",
+        dest: "Path | str",
+        retries: int = 3,
+        delay: float = 0.5,
+    ) -> bool:
+        """
+        Copy a file with ``shutil.copy2``, retrying on ``PermissionError``.
+
+        NTFS reparse-point / antivirus locks can make a file briefly
+        unreadable; try opening it ``retries`` times with a short sleep
+        between attempts instead of failing the conversion.
+
+        Args:
+            source: Source file path
+            dest: Destination file path
+            retries: Number of attempts (>= 1)
+            delay: Base seconds to sleep between attempts (grows linearly)
+
+        Returns:
+            True if the copy succeeded, False otherwise
+        """
+        for attempt in range(1, max(1, retries) + 1):
+            try:
+                shutil.copy2(source, dest)
+                return True
+            except PermissionError as e:
+                if attempt < retries:
+                    self.logger.warning(
+                        "PermissionError copying %s -> %s (attempt %d/%d), retrying: %s",
+                        source,
+                        dest,
+                        attempt,
+                        retries,
+                        e,
+                    )
+                    time.sleep(delay * attempt)
+                else:
+                    self.logger.error(
+                        "Giving up on copying %s -> %s after %d attempts: %s",
+                        source,
+                        dest,
+                        retries,
+                        e,
+                    )
+            except OSError as e:
+                self.logger.error("Error copying %s -> %s: %s", source, dest, e)
+                return False
+        return False
 
     # ------------------------------------------------------------------
     # FCS DATA segment helpers (native parser – no external dependencies)
@@ -286,17 +339,28 @@ class FormatConverter:
                 self.logger.info(
                     f"Reusing existing TIFF for {czi_file.name}: " f"{existing_tiff.name}"
                 )
+                # Copy the existing TIFF into the output dir so the manifest
+                # points at the output tree (not into the source tree) and so
+                # the downstream file organizer can find it alongside the
+                # other converted files.
+                copied_tiff = output_path / existing_tiff.name
+                if not copied_tiff.exists() or copied_tiff.stat().st_size == 0:
+                    if not self._copy_with_retry(existing_tiff, copied_tiff):
+                        # Fall back to the source-tree path so the result is
+                        # still recorded (the file organizer also falls back
+                        # to data_root lookups).
+                        copied_tiff = existing_tiff
                 # Write metadata sidecar referencing the existing file
                 metadata = self.metadata_extractor.extract_czi_metadata(czi_path)
                 metadata["conversion"] = {
                     "library": "existing_tiff",
                     "note": "TIFF already exists alongside CZI – no conversion needed",
-                    "output_file": existing_tiff.name,
+                    "output_file": copied_tiff.name,
                 }
                 metadata_path = output_path / (czi_file.stem + "_metadata.json")
                 with open(metadata_path, "w", encoding="utf-8") as f:
                     json.dump(metadata, f, indent=2, default=str)
-                results.append(str(existing_tiff))
+                results.append(str(copied_tiff))
                 return results
 
             # Extract metadata (always – regardless of conversion success)
@@ -955,13 +1019,53 @@ class FormatConverter:
             self.logger.error(f"Error converting {xml_path} to JSON: {e}")
             return ""
 
-    def batch_convert_folder(self, folder_path: str, output_dir: str) -> List[ConversionResult]:
+    def _iter_candidate_files(self, folder: Path, include_folders: Optional[List[str]]):
+        """Yield the candidate files to convert.
+
+        GAP-3: when ``include_folders`` is given, only files inside the
+        resolved ``folder/<name>`` subdirectories are yielded.  A spec that
+        resolves to nothing is warned about; if *no* spec resolves, the
+        generator yields NOTHING (it never falls back to a full scan).
+        Without ``include_folders`` this behaves exactly like the legacy
+        ``folder.rglob("*")`` full scan.
+        """
+        if not include_folders:
+            yield from folder.rglob("*")
+            return
+
+        resolved: list[Path] = []
+        for name in include_folders:
+            candidate = folder / name
+            if candidate.is_dir():
+                resolved.append(candidate)
+            else:
+                self.logger.warning(
+                    "include_folders entry did not resolve to a directory: %s",
+                    candidate,
+                )
+        if not resolved:
+            self.logger.error(
+                "No include_folders entry resolved under %s — converting nothing",
+                folder,
+            )
+            return
+        for base in resolved:
+            yield from base.rglob("*")
+
+    def batch_convert_folder(
+        self,
+        folder_path: str,
+        output_dir: str,
+        include_folders: Optional[List[str]] = None,
+    ) -> List[ConversionResult]:
         """
         Batch convert all files in a folder.
 
         Args:
             folder_path: Path to the folder containing files
             output_dir: Directory to save converted files
+            include_folders: Optional folder names (relative to ``folder_path``)
+                restricting the conversion scope (GAP-3).  ``None`` = full scan.
 
         Returns:
             List of ConversionResult objects
@@ -973,20 +1077,35 @@ class FormatConverter:
         # Create output directory structure
         output_path.mkdir(parents=True, exist_ok=True)
 
-        # Create subdirectories
+        # Create subdirectories (metadata sidecars are written next to the
+        # converted files, so no separate metadata directory is needed)
         (output_path / "original").mkdir(exist_ok=True)
         (output_path / "converted").mkdir(exist_ok=True)
-        (output_path / "metadata").mkdir(exist_ok=True)
+
+        # Namespace converted files PER EXPERIMENT (subdirectory per
+        # experiment) so same-named files from different experiments do not
+        # overwrite each other in a single flat ``converted/`` dir (the 28
+        # name collisions found in the pilot).  Files directly under the data
+        # root (no experiment subfolder) fall back to a ``_root`` namespace.
+        def _experiment_namespace(path: Path) -> str:
+            rel = path.relative_to(folder)
+            if len(rel.parts) >= 2:
+                return rel.parts[0]
+            return "_root"
 
         # Process each file
-        for item in folder.rglob("*"):
+        for item in self._iter_candidate_files(folder, include_folders):
             if item.is_file():
                 suffix = item.suffix.lower()
+                # Per-experiment output subdirectory (created eagerly so the
+                # converters can write into it).
+                converted_dir = output_path / "converted" / _experiment_namespace(item)
+                converted_dir.mkdir(parents=True, exist_ok=True)
 
                 try:
                     if suffix == ".czi":
                         converted_files = self.convert_czi_to_tiff(
-                            str(item), str(output_path / "converted")
+                            str(item), str(converted_dir)
                         )
                         for cf in converted_files:
                             results.append(
@@ -996,8 +1115,7 @@ class FormatConverter:
                                     success=True,
                                     conversion_type="czi_to_tiff",
                                     metadata_file=str(
-                                        output_path
-                                        / "converted"
+                                        converted_dir
                                         / (Path(cf).stem + "_metadata.json")
                                     ),
                                 )
@@ -1006,7 +1124,7 @@ class FormatConverter:
                     # --- Hamamatsu slide scanner (.ndpi) → TIFF ---
                     elif suffix == ".ndpi":
                         tiff_path, metadata_path = self.convert_ndpi_to_tiff(
-                            str(item), str(output_path / "converted")
+                            str(item), str(converted_dir)
                         )
                         if tiff_path:
                             results.append(
@@ -1022,7 +1140,7 @@ class FormatConverter:
                     # --- Leica confocal (.lif) → TIFF ---
                     elif suffix == ".lif":
                         tiff_path, metadata_path = self.convert_lif_to_tiff(
-                            str(item), str(output_path / "converted")
+                            str(item), str(converted_dir)
                         )
                         if tiff_path:
                             results.append(
@@ -1037,7 +1155,7 @@ class FormatConverter:
 
                     elif suffix == ".fcs":
                         csv_path, metadata_path = self.convert_fcs_to_csv(
-                            str(item), str(output_path / "converted")
+                            str(item), str(converted_dir)
                         )
                         if csv_path:
                             results.append(
@@ -1052,7 +1170,7 @@ class FormatConverter:
 
                     elif suffix in [".xlsx", ".xlsm", ".xls"]:
                         csv_path, metadata_path = self.convert_excel_to_csv(
-                            str(item), str(output_path / "converted")
+                            str(item), str(converted_dir)
                         )
                         if csv_path:
                             results.append(
@@ -1067,7 +1185,7 @@ class FormatConverter:
 
                     elif suffix == ".wsp":
                         json_path = self.convert_flowjo_to_json(
-                            str(item), str(output_path / "converted")
+                            str(item), str(converted_dir)
                         )
                         if json_path:
                             results.append(
@@ -1077,8 +1195,7 @@ class FormatConverter:
                                     success=True,
                                     conversion_type="wsp_to_json",
                                     metadata_file=str(
-                                        output_path
-                                        / "converted"
+                                        converted_dir
                                         / (Path(json_path).stem + "_metadata.json")
                                     ),
                                 )
@@ -1086,7 +1203,7 @@ class FormatConverter:
 
                     elif suffix == ".xml":
                         json_path = self.convert_xml_to_json(
-                            str(item), str(output_path / "converted")
+                            str(item), str(converted_dir)
                         )
                         if json_path:
                             results.append(
@@ -1096,8 +1213,7 @@ class FormatConverter:
                                     success=True,
                                     conversion_type="xml_to_json",
                                     metadata_file=str(
-                                        output_path
-                                        / "converted"
+                                        converted_dir
                                         / (Path(json_path).stem + "_metadata.json")
                                     ),
                                 )
@@ -1106,7 +1222,7 @@ class FormatConverter:
                     # --- Leica LAS X metadata files (XML-based) → JSON ---
                     elif suffix in [".xlif", ".lof", ".xlef", ".lifext", ".xsl"]:
                         json_path = self.convert_xml_to_json(
-                            str(item), str(output_path / "converted")
+                            str(item), str(converted_dir)
                         )
                         if json_path:
                             results.append(
@@ -1116,8 +1232,7 @@ class FormatConverter:
                                     success=True,
                                     conversion_type="leica_xml_to_json",
                                     metadata_file=str(
-                                        output_path
-                                        / "converted"
+                                        converted_dir
                                         / (Path(json_path).stem + "_metadata.json")
                                     ),
                                 )
@@ -1126,7 +1241,7 @@ class FormatConverter:
                     # --- GraphPad Prism (.pzfx, XML-based) → JSON ---
                     elif suffix == ".pzfx":
                         json_path = self.convert_xml_to_json(
-                            str(item), str(output_path / "converted")
+                            str(item), str(converted_dir)
                         )
                         if json_path:
                             results.append(
@@ -1136,8 +1251,7 @@ class FormatConverter:
                                     success=True,
                                     conversion_type="pzfx_to_json",
                                     metadata_file=str(
-                                        output_path
-                                        / "converted"
+                                        converted_dir
                                         / (Path(json_path).stem + "_metadata.json")
                                     ),
                                 )
@@ -1149,21 +1263,33 @@ class FormatConverter:
                         continue
 
                     else:
-                        # Copy other files as-is
-                        target_path = output_path / "original" / item.name
-                        import shutil
-
-                        shutil.copy2(str(item), target_path)
-                        results.append(
-                            ConversionResult(
-                                source_file=str(item),
-                                target_file=str(target_path),
-                                success=True,
-                                conversion_type="copy",
-                                metadata_file=None,
+                        # Copy other files as-is (namespaced per experiment to
+                        # avoid same-name collisions, with retry on
+                        # PermissionError).
+                        original_dir = output_path / "original" / _experiment_namespace(item)
+                        original_dir.mkdir(parents=True, exist_ok=True)
+                        target_path = original_dir / item.name
+                        if self._copy_with_retry(str(item), target_path):
+                            results.append(
+                                ConversionResult(
+                                    source_file=str(item),
+                                    target_file=str(target_path),
+                                    success=True,
+                                    conversion_type="copy",
+                                    metadata_file=None,
+                                )
                             )
-                        )
-                        self.logger.info(f"Copied {item.name} (no conversion needed)")
+                            self.logger.info(f"Copied {item.name} (no conversion needed)")
+                        else:
+                            results.append(
+                                ConversionResult(
+                                    source_file=str(item),
+                                    target_file="",
+                                    success=False,
+                                    conversion_type="copy",
+                                    error_message=f"Could not copy {item.name} (unreadable)",
+                                )
+                            )
 
                 except Exception as e:
                     results.append(
@@ -1177,28 +1303,53 @@ class FormatConverter:
                     )
                     self.logger.error(f"Error processing {item.name}: {e}")
 
-        # Generate conversion manifest
+        # Generate conversion manifest.  This describes ONE conversion run
+        # (``run_scope``) while ``cumulative_conversions``/``cumulative_files``
+        # describe everything on disk after merging any previous manifest, so a
+        # later incremental run no longer looks like the investigation total
+        # (Group-2 defect 12).
+        run_conversions = [
+            {
+                "source": r.source_file,
+                "target": r.target_file,
+                "success": r.success,
+                "type": r.conversion_type,
+                "metadata_file": r.metadata_file,
+                "error": r.error_message,
+            }
+            for r in results
+        ]
+        manifest_path = output_path / "conversion_manifest.json"
+        cumulative: List[Dict[str, Any]] = []
+        if manifest_path.is_file():
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as handle:
+                    previous = json.load(handle)
+                cumulative = [
+                    item
+                    for item in (previous.get("cumulative_conversions") or [])
+                    if isinstance(item, dict)
+                ]
+            except (OSError, json.JSONDecodeError):
+                cumulative = []
+        by_source = {item.get("source"): item for item in cumulative}
+        for item in run_conversions:
+            by_source[item.get("source")] = item
+        cumulative = list(by_source.values())
+
         manifest = {
             "conversion_date": datetime.now().isoformat(),
+            "run_scope": "conversion_run",
             "source_folder": str(folder),
             "output_folder": str(output_dir),
             "total_files": len(results),
             "successful_conversions": len([r for r in results if r.success]),
             "failed_conversions": len([r for r in results if not r.success]),
-            "conversions": [
-                {
-                    "source": r.source_file,
-                    "target": r.target_file,
-                    "success": r.success,
-                    "type": r.conversion_type,
-                    "metadata_file": r.metadata_file,
-                    "error": r.error_message,
-                }
-                for r in results
-            ],
+            "conversions": run_conversions,
+            "cumulative_files": len(cumulative),
+            "cumulative_conversions": cumulative,
         }
 
-        manifest_path = output_path / "conversion_manifest.json"
         with open(manifest_path, "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=2)
 

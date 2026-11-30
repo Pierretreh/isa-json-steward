@@ -1,5 +1,24 @@
 [flake8]
 max-line-length = 100
+# Generated / scratch trees (mirrors .gitignore): never linted.
+exclude =
+    .git,
+    __pycache__,
+    .venv,
+    build,
+    dist,
+    *.egg-info,
+    staging,
+    reports,
+    crash_reports,
+    investigations,
+    _probe*.py,
+    _tmp*.py,
+    scripts/_probe*.py,
+    scripts/_cpu*.py,
+    scripts/tmp_*.py,
+    scripts/group11_*.py,
+    scripts/verify_inv_ukf.py
 extend-ignore =
     # E203: whitespace before ':' — conflicts with black's formatting of slices
     E203,

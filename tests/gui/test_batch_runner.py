@@ -212,12 +212,18 @@ class TestBatchWorker:
                 f"parity mismatch on {field_name}: "
                 f"worker={getattr(result, field_name)} direct={getattr(direct, field_name)}"
             )
-        # Both produced a report with the same summary block
+        # Both produced a report with the same summary block.  Wall-clock
+        # processing time is inherently nondeterministic across two runs --
+        # compare only the deterministic fields (same set as above).
         import json
 
         direct_report = json.loads((out_direct / "processing_report.json").read_text())
         worker_report = json.loads((out_worker / "processing_report.json").read_text())
-        assert direct_report["summary"] == worker_report["summary"]
+        direct_summary = dict(direct_report["summary"])
+        worker_summary = dict(worker_report["summary"])
+        direct_summary.pop("processing_time_seconds", None)
+        worker_summary.pop("processing_time_seconds", None)
+        assert direct_summary == worker_summary
         assert direct_report["summary"]["total_experiments"] == 1
 
 
@@ -352,5 +358,11 @@ class TestBatchProcessingDialog:
         worker.wait(5_000)  # clean thread teardown
         assert "Pipeline cancelled by user" in result.errors
         assert result.classifications == {}
-        # No Step-7 / report output was produced (cancelled before organizing).
-        assert not (output_dir / "processing_report.json").exists()
+        # The run was short-circuited before organizing, but the processing
+        # report is ALWAYS written (batch_processor._save_processing_report,
+        # even for cancelled/crashed runs) so the outcome stays inspectable;
+        # it must record the cancellation.
+        import json
+
+        report = json.loads((output_dir / "processing_report.json").read_text(encoding="utf-8"))
+        assert any("cancelled" in error.lower() for error in report.get("errors", []))

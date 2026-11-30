@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from utils.batch.folder_scanner import FileInventory
 from utils.batch.isa_json_generator import ISAAssay, ISAInvestigation, ISAJsonGenerator, ISAStudy
 
 
@@ -364,7 +365,9 @@ class TestParameterPopulation:
         assert cell_type_pv is not None
         assert "muller_cell" in cell_type_pv["value"]["annotationValue"]
 
-        # Check that concentration was extracted
+        # Check that the calcein concentration is a REAGENT parameter (Fix 4):
+        # it is no longer mapped to the treatment concentrations, so it falls
+        # back to the (empty) template default and is skipped.
         conc_pv = next(
             (
                 pv
@@ -373,8 +376,7 @@ class TestParameterPopulation:
             ),
             None,
         )
-        assert conc_pv is not None
-        assert "50" in conc_pv["value"]["annotationValue"]
+        assert conc_pv is None
 
         # Check that time points were extracted
         time_pv = next(
@@ -766,3 +768,277 @@ class TestPathAFcsAssayEnrichment:
         assert "Live/Dead" in desc
         assert "LSRFortessa" in desc
         assert "2025-12-16" in desc
+
+
+@pytest.mark.unit
+@pytest.mark.batch_component
+class TestGap4TileSkipAndExtensionMaps:
+    """WI-8: GAP-4 tile-skip logic and assay extension-map additions.
+
+    ``_create_data_files`` must skip top-level pyramidal tiles
+    (``*_c0x0-...`` / ``*_c1x0-...``) while keeping channel-split sidecars
+    inside ``*_files`` / ``*.tif_files`` subdirectories, and recognise
+    ``.wsp`` for calcein/microscopy assays plus ``.lif``/``.lifext`` for
+    slidescanner/microscopy assays (the ``primary_extensions`` /
+    ``secondary_extensions`` maps).
+    """
+
+    def test_top_level_pyramidal_tiles_are_skipped(self, isa_json_generator):
+        """Top-level ``*_c0x0-``/``*_c1x0-`` tiles are dropped; real files stay."""
+        inventory = FileInventory(
+            tiff_files=[
+                "E1_x_c0x0-1388y0-1040.tif",
+                "E1_x_c1x0-1388y0-1040.tif",
+                "E1_x.tif",
+            ],
+        )
+
+        data_files = isa_json_generator._create_data_files(inventory, "assay_1")
+
+        assert [f["name"] for f in data_files] == ["E1_x.tif"]
+
+    def test_channel_split_sidecars_inside_files_dirs_are_kept(self, isa_json_generator):
+        """Per-channel tiles inside ``*_files`` / ``*.tif_files`` dirs survive."""
+        inventory = FileInventory(
+            tiff_files=[
+                "E1_x.tif",
+                "E1_x.tif_files/E1_x_c0x0-1388y0-1040.tif",
+                "E1_x.tif_files/E1_x_c1x0-1388y0-1040.tif",
+            ],
+            png_files=[
+                "E1_x.png_files/E1_x_c0x0-1388y0-1040.png",
+                "E1_x.png_files/E1_x_c1x0-1388y0-1040.png",
+            ],
+            other_files=[
+                "E1_x_files/E1_x_c0x0-1388y0-1040.dat",
+            ],
+        )
+
+        data_files = isa_json_generator._create_data_files(inventory, "assay_1")
+
+        assert sorted(f["name"] for f in data_files) == [
+            "E1_x.tif",
+            "E1_x_c0x0-1388y0-1040.dat",
+            "E1_x_c0x0-1388y0-1040.png",
+            "E1_x_c0x0-1388y0-1040.tif",
+            "E1_x_c1x0-1388y0-1040.png",
+            "E1_x_c1x0-1388y0-1040.tif",
+        ]
+
+    def test_wsp_recognized_for_calcein_assays(self, isa_json_generator):
+        """``.wsp`` is a relevant calcein file (GAP-4 extension map)."""
+        inventory = FileInventory(
+            czi_files=["img.czi"],
+            wsp_files=["workspace.wsp"],
+            ndpi_files=["slide.ndpi"],  # irrelevant for calcein
+        )
+
+        data_files = isa_json_generator._create_data_files(inventory, "assay_1", "calcein")
+
+        names = sorted(f["name"] for f in data_files)
+        assert names == ["img.czi", "workspace.wsp"]
+        wsp_entry = next(f for f in data_files if f["name"] == "workspace.wsp")
+        assert wsp_entry["type"] == "Derived Data File"
+
+    def test_wsp_recognized_for_microscopy_assays(self, isa_json_generator):
+        """``.wsp`` is a relevant microscopy file (GAP-4 extension map)."""
+        inventory = FileInventory(
+            czi_files=["img.czi"],
+            wsp_files=["workspace.wsp"],
+            pzfx_files=["stats.pzfx"],  # irrelevant for microscopy
+        )
+
+        data_files = isa_json_generator._create_data_files(inventory, "assay_1", "microscopy")
+
+        assert sorted(f["name"] for f in data_files) == ["img.czi", "workspace.wsp"]
+
+    def test_lif_and_lifext_recognized_for_slidescanner_assays(self, isa_json_generator):
+        """``.lif``/``.lifext`` are relevant slidescanner files (GAP-4 map)."""
+        inventory = FileInventory(
+            ndpi_files=["slide.ndpi"],
+            lif_files=["scan.lif"],
+            lifext_files=["scan.lifext"],
+            pzfx_files=["stats.pzfx"],  # irrelevant for slidescanner
+        )
+
+        data_files = isa_json_generator._create_data_files(inventory, "assay_1", "slidescanner")
+
+        assert sorted(f["name"] for f in data_files) == [
+            "scan.lif",
+            "scan.lifext",
+            "slide.ndpi",
+        ]
+
+    def test_lif_and_lifext_recognized_for_microscopy_assays(self, isa_json_generator):
+        """``.lif``/``.lifext`` are relevant microscopy files (GAP-4 map)."""
+        inventory = FileInventory(
+            czi_files=["img.czi"],
+            lif_files=["scan.lif"],
+            lifext_files=["scan.lifext"],
+            pzfx_files=["stats.pzfx"],  # irrelevant for microscopy
+        )
+
+        data_files = isa_json_generator._create_data_files(inventory, "assay_1", "microscopy")
+
+        assert sorted(f["name"] for f in data_files) == [
+            "img.czi",
+            "scan.lif",
+            "scan.lifext",
+        ]
+
+
+_PROFILE_DIR = Path(__file__).resolve().parent.parent.parent / "domain-profile"
+
+
+class TestElnGeneratorIntegration:
+    """ELN sidecar integration in the generator (S7/S8/S10/S11 fixes)."""
+
+    def _generator(self):
+        from utils.config_loader import get_profile, set_profile
+
+        set_profile(str(_PROFILE_DIR))
+        return ISAJsonGenerator(
+            templates_root=str(
+                Path(get_profile().get_templates_root()) / "assay_templates"
+            )
+        )
+
+    def _sidecar(self, tmp_path: Path, doc_id: str = "1001") -> Path:
+        folder = tmp_path / f"INM{doc_id}_Purified-019-condition-record"
+        folder.mkdir()
+        sidecar = tmp_path / f"{folder.name}.eln.json"
+        sidecar.write_text(
+            json.dumps(
+                {
+                    "schema": "isa-inm/eln-document/1",
+                    "docId": doc_id,
+                    "studyId": f"study_INM{doc_id}",
+                    "title": "Purified 019 condition record",
+                    "slug": folder.name.split("_", 1)[1],
+                    "folder": folder.name,
+                    "author": "author@example.com",
+                    "creationDate": "2026-03-10T14:05:43Z",
+                    "lastModifiedDate": "2026-03-13T10:16:13Z",
+                    "folderId": "21712",
+                    "folderName": "Expression and analysis for LL-PS",
+                    "plain_text": "Eylea 40 mg/ml = 348 uM\nPPEP1 52 uM",
+                    "conditions": [
+                        {
+                            "label": "E4 (1)",
+                            "text": "pVV024 40 uM + 32 uM Eylea + 2 uM PPEP1",
+                            "well": "E4",
+                            "index": "1",
+                        },
+                        {
+                            "label": "F4 (2)",
+                            "text": "pVV024 20 uM - diluted to VH",
+                            "well": "F4",
+                            "index": "2",
+                        },
+                    ],
+                    "images": [],
+                    "attachment_records": [],
+                    "missing_binaries": [],
+                    "record_xml": "",
+                    "record_name": "",
+                    "status": "ok",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return folder
+
+    def test_generate_study_applies_eln_sidecar(self, tmp_path: Path):
+        """The GUI path (generate_study) must honour the ELN sidecar (S10)."""
+        folder = self._sidecar(tmp_path)
+        study = self._generator().generate_study(folder, "inv", "study_INM1001")
+        assert study.study_title == "Purified 019 condition record"
+        assert len(study.materials["samples"]) == 2
+        comments = {c["name"]: c["value"] for c in study.comments}
+        assert comments["RSpace docId"] == "1001"
+
+    def test_note_only_record_gets_documentation_assay(self, tmp_path: Path):
+        gen = self._generator()
+        folder = tmp_path / "INM27515_Results"
+        folder.mkdir()
+        sidecar = tmp_path / f"{folder.name}.eln.json"
+        sidecar.write_text(
+            json.dumps(
+                {
+                    "docId": "27515",
+                    "studyId": "study_INM27515",
+                    "title": "Results from analysis 018-060",
+                    "folder": folder.name,
+                    "plain_text": "Heatmaps.pptx\nProtein concentration.docx",
+                    "conditions": [],
+                    "images": [],
+                    "attachment_records": [
+                        {"fileName": "Heatmaps.pptx", "name": "Heatmaps.pptx",
+                         "extension": "pptx", "present": True},
+                        {
+                            "fileName": "Protein concentration.docx",
+                            "name": "Protein concentration.docx",
+                            "extension": "docx",
+                            "present": True,
+                        },
+                    ],
+                    "missing_binaries": [],
+                    "record_xml": "",
+                    "record_name": "",
+                }
+            ),
+            encoding="utf-8",
+        )
+        exp_meta = gen._extract_experiment_metadata(folder.name, file_names=[])
+        eln = gen._integrate_eln_sidecar(exp_meta, str(folder), folder.name)
+        assert eln is not None
+        assert exp_meta["assay_types"] == ["documentation"]
+        assert exp_meta["factor_combinations"] == []
+        assert exp_meta["factor_values"] == {}
+
+    def test_factor_ontology_types(self):
+        gen = self._generator()
+        meta = {
+            "factor_values": {
+                "well": ["E4"],
+                "process_step": ["lysis"],
+                "modifier": ["after SEC"],
+                "dilution_ratio": ["1:1"],
+                "excipient": ["HPMC"],
+                "treatment": ["pVV019"],
+                "concentration": ["40um"],
+            },
+            "factor_combinations": [],
+            "concentrations": [40],
+            "cell_types": ["unknown"],
+            "eln": {"docId": "1001"},
+        }
+        _chars, _units, factors = gen._build_study_ontology(meta)
+        types = {
+            f["@id"]: (f["factorType"]["termSource"], f["factorType"]["termAccession"])
+            for f in factors
+        }
+        assert types["#factor/well"][0] == "OBI"
+        assert types["#factor/process_step"][0] == "OBI"
+        assert types["#factor/modifier"][0] == "OBI"
+        assert types["#factor/dilution_ratio"] == (
+            "PATO",
+            "http://purl.obolibrary.org/obo/PATO_0001470",
+        )
+        assert types["#factor/excipient"][0] == "CHEBI"
+        assert types["#factor/treatment"][0] == "CHEBI"
+
+    def test_eln_attachment_partition_routing(self):
+        gen = self._generator()
+        inventory = FileInventory(
+            xlsx_files=["attachments/measurement.xlsx"],
+            other_files=["attachments/gallery.pptx", "attachments/protocol.docx"],
+        )
+        partition = gen._partition_files_for_assays(
+            inventory,
+            ["fluorescence", "documentation", "microscopy"],
+            eln_mode=True,
+        )
+        assert partition["fluorescence"] == ["attachments/measurement.xlsx"]
+        assert partition["microscopy"] == ["attachments/gallery.pptx"]
+        assert partition["documentation"] == ["attachments/protocol.docx"]

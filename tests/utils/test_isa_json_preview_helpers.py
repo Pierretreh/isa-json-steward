@@ -475,7 +475,8 @@ class TestMaterialPreviewHtml:
         material = helper._materials_by_id["#other_buffer"]
         html_out = helper.get_material_preview_html(material)
         assert "<b>Used in Assays:</b>" in html_out
-        assert "western" in html_out
+        # The human assay name wins over the @id fragment (inv_ukf behavior).
+        assert "Western blot" in html_out
 
     def test_string_category_and_value(self, helper):
         """Non-dict category refs and plain values are handled."""
@@ -524,8 +525,8 @@ class TestAssayPreviewHtml:
         return helper.get_assay_preview_html(assay)
 
     def test_contains_display_name_and_id(self, html_out):
-        """The assay display name (from @id) and raw id are rendered."""
-        assert '<b style="font-size: 14px;">western</b>' in html_out
+        """The human assay display name and raw id are rendered."""
+        assert '<b style="font-size: 14px;">Western blot</b>' in html_out
         assert "#assay_western" in html_out
 
     def test_measurement_type_rendered(self, html_out):

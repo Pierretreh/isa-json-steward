@@ -457,10 +457,18 @@ class TestNoHorizontalScroll:
         header = table.horizontalHeader()
 
         assert header.textElideMode() == Qt.TextElideMode.ElideRight
-        labels = ["Name", "Type", "ID", "Characteristics", "Derives From"]
+        labels = [
+            "Name",
+            "Study",
+            "Type",
+            "ID",
+            "Factor Values",
+            "Characteristics",
+            "Derives From",
+        ]
         fm = header.fontMetrics()
         # Content columns size to their content: the full header text fits.
-        for col in range(4):
+        for col in range(6):
             assert header.sectionSize(col) >= fm.horizontalAdvance(
                 labels[col]
             ), f"column {col} header {labels[col]!r} is cut mid-word"

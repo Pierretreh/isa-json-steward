@@ -111,10 +111,12 @@ class AssaysPage(ScrollablePage):
                 else:
                     parameters[name] = str(value)
 
-        # Extract assay_id and name from @id (ISA-JSON doesn't allow 'name' property for assays)
+        # Extract assay_id and name.  Converted datasets (e.g. inv_ukf) carry
+        # a human "name" property that is friendlier than the @id fragment --
+        # prefer it; fall back to @id parsing for GUI-exported ISA-JSON.
         assay_id = isa_assay.get("@id", "")
-        assay_name = ""
-        if assay_id:
+        assay_name = str(isa_assay.get("name", "") or "")
+        if not assay_name and assay_id:
             if "#" in assay_id:
                 fragment = assay_id.split("#")[-1]
                 # Extract name from assay_id (e.g., "assay_SDS-PAGE_assay" -> "SDS-PAGE assay")
@@ -184,10 +186,26 @@ class AssaysPage(ScrollablePage):
         # Extract dataFiles
         data_files = isa_assay.get("dataFiles", [])
 
+        # Ontology terms: measurement-type accession (OBI_0000916 etc.) plus
+        # the technology type with its own accession.
+        mt_accession = ""
+        if isinstance(measurement_type, dict):
+            mt_accession = str(measurement_type.get("termAccession", "") or "")
+        ontology_id = mt_accession.rstrip("/").split("/")[-1] if mt_accession else ""
+        technology_type = isa_assay.get("technologyType", {})
+        technology_text = ""
+        if isinstance(technology_type, dict) and technology_type.get("annotationValue"):
+            technology_text = str(technology_type.get("annotationValue", ""))
+            tech_accession = str(technology_type.get("termAccession", "") or "")
+            if tech_accession:
+                technology_text += f" ({tech_accession.rstrip('/').split('/')[-1]})"
+
         return {
             "assay_id": assay_id,
             "name": assay_name,
             "assay_type": assay_type,
+            "ontology_id": ontology_id,
+            "technology_type": technology_text,
             "date": date,  # Now from processSequence
             "description": description,  # From comments
             "performer": performer,  # From processSequence
@@ -248,18 +266,28 @@ class AssaysPage(ScrollablePage):
         self.table = QTableWidget()
         set_test_id(self.table, "page.assays.assaysTable", accessible_name="Assays table")
         self.table.setAccessibleDescription("Assays of the current study")
-        self.table.setColumnCount(6)
+        self.table.setColumnCount(8)
         self.table.setHorizontalHeaderLabels(
-            ["Assay Name", "Type", "Date", "Performer", "Materials", "Files"]
+            [
+                "Assay Name",
+                "Type",
+                "Ontology ID",
+                "Technology Type",
+                "Date",
+                "Performer",
+                "Materials",
+                "Files",
+            ]
         )
         # U-08: content columns size to their content (full header text or a
         # clean "…" instead of mid-word clipping) and the last column
         # stretches to fill the panel.
         assay_header = self.table.horizontalHeader()
-        for col in range(5):
+        for col in range(7):
             assay_header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        assay_header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        assay_header.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
         assay_header.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
@@ -411,8 +439,12 @@ class AssaysPage(ScrollablePage):
 
             self.table.setItem(row, 0, QTableWidgetItem(assay.get("name", "")))
             self.table.setItem(row, 1, QTableWidgetItem(assay.get("assay_type", "")))
-            self.table.setItem(row, 2, QTableWidgetItem(assay.get("date", "")))
-            self.table.setItem(row, 3, QTableWidgetItem(assay.get("performer", "")))
+            ontology_item = QTableWidgetItem(assay.get("ontology_id", ""))
+            self.table.setItem(row, 2, ontology_item)
+            technology_item = QTableWidgetItem(assay.get("technology_type", ""))
+            self.table.setItem(row, 3, technology_item)
+            self.table.setItem(row, 4, QTableWidgetItem(assay.get("date", "")))
+            self.table.setItem(row, 5, QTableWidgetItem(assay.get("performer", "")))
 
             # Display linked materials
             inputs = assay.get("inputs", [])
@@ -422,14 +454,14 @@ class AssaysPage(ScrollablePage):
                 # Truncate if too long
                 if len(materials_text) > 30:
                     materials_text = materials_text[:27] + "..."
-                self.table.setItem(row, 4, QTableWidgetItem(materials_text))
+                self.table.setItem(row, 6, QTableWidgetItem(materials_text))
             else:
-                self.table.setItem(row, 4, QTableWidgetItem("-"))
+                self.table.setItem(row, 6, QTableWidgetItem("-"))
 
             # Count files
             files = assay.get("files", [])
             file_count = len(files) if isinstance(files, list) else 0
-            self.table.setItem(row, 5, QTableWidgetItem(str(file_count)))
+            self.table.setItem(row, 7, QTableWidgetItem(str(file_count)))
 
         self._update_action_states()
 
@@ -467,6 +499,14 @@ class AssaysPage(ScrollablePage):
         html_parts.append(
             f'<span>Type:</span> {ISAJsonPreviewHelper._escape(assay.get("assay_type", ""))}<br>'  # noqa: E501
         )
+        if assay.get("ontology_id"):
+            html_parts.append(
+                f'<span>Ontology ID:</span> {ISAJsonPreviewHelper._escape(assay.get("ontology_id", ""))}<br>'  # noqa: E501
+            )
+        if assay.get("technology_type"):
+            html_parts.append(
+                f'<span>Technology:</span> {ISAJsonPreviewHelper._escape(assay.get("technology_type", ""))}<br>'  # noqa: E501
+            )
         html_parts.append(
             f'<span>Date:</span> {ISAJsonPreviewHelper._escape(assay.get("date", ""))}<br>'  # noqa: E501
         )

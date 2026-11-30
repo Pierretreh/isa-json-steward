@@ -56,6 +56,19 @@ class ISAJsonValidator:
             "ontologySourceReferences",
         ]
 
+        # Fields required on the lightweight study reference (stub) that the
+        # investigation index carries for each study.  The full-study fields
+        # (assays, materials, protocols, processSequence) are validated
+        # against the resolved ``studies/<id>/study.json`` content instead,
+        # so the index stubs no longer produce false
+        # "Missing required field" errors.
+        self.required_study_reference_fields = [
+            "identifier",
+            "title",
+            "description",
+            "submissionDate",
+        ]
+
         self.required_study_fields = [
             "identifier",
             "title",
@@ -112,8 +125,9 @@ class ISAJsonValidator:
                 result.warnings.append("No studies found in investigation")
             else:
                 result.info.append(f"Found {len(studies)} studies")
+                investigation_dir = Path(investigation_path).parent
                 for i, study in enumerate(studies):
-                    study_result = self._validate_study(study, f"study_{i}")
+                    study_result = self._validate_study(study, f"study_{i}", investigation_dir)
                     result.errors.extend(study_result.errors)
                     result.warnings.extend(study_result.warnings)
                     result.info.extend(study_result.info)
@@ -145,27 +159,63 @@ class ISAJsonValidator:
 
         return result
 
-    def _validate_study(self, study: Dict[str, Any], study_id: str) -> ValidationResult:
+    def _validate_study(
+        self,
+        study: Dict[str, Any],
+        study_id: str,
+        investigation_dir: Optional[Path] = None,
+    ) -> ValidationResult:
         """
         Validate a study within an investigation.
 
+        The investigation index carries *lightweight* study references
+        (stubs with ``@id``/``identifier``/``title``/``description``/
+        ``filename``/dates only).  The full-study fields (``assays``,
+        ``materials``, ``protocols``, ``processSequence``) live in the
+        per-study ``studies/<id>/study.json`` file, so they are validated
+        against the resolved content — the stub itself is only checked for
+        its own reference fields.  When the study dict already carries the
+        full fields (inline representation) they are validated as-is.
+
         Args:
-            study: Study data
+            study: Study data (full study dict or lightweight reference)
             study_id: Study identifier for error messages
+            investigation_dir: Directory containing the investigation JSON;
+                used to resolve ``studies/<id>/study.json`` for lightweight
+                references.  ``None`` (or an unresolvable reference) falls
+                back to validating the dict as-is.
 
         Returns:
             ValidationResult object
         """
         result = ValidationResult(is_valid=True, validation_type="study")
 
-        # Validate required fields
-        for field_ in self.required_study_fields:
-            if field_ not in study:
-                result.is_valid = False
-                result.errors.append(f"{study_id}: Missing required field: {field_}")
+        full_study = self._resolve_full_study(study, investigation_dir)
+
+        # Validate required fields.  For a lightweight reference (stub) only
+        # the reference fields are required; the full-study fields are
+        # validated against the resolved study.json content.
+        required_fields = self.required_study_fields
+        if full_study is study:
+            # Inline/full representation: validate all required fields.
+            for field_ in required_fields:
+                if field_ not in study:
+                    result.is_valid = False
+                    result.errors.append(f"{study_id}: Missing required field: {field_}")
+        else:
+            # Lightweight reference: validate its own fields on the stub,
+            # the full-study fields on the resolved content.
+            for field_ in self.required_study_reference_fields:
+                if field_ not in study:
+                    result.is_valid = False
+                    result.errors.append(f"{study_id}: Missing required field: {field_}")
+            for field_ in self.required_study_fields:
+                if field_ not in full_study:
+                    result.is_valid = False
+                    result.errors.append(f"{study_id}: Missing required field: {field_}")
 
         # Validate assays
-        assays = study.get("assays", [])
+        assays = full_study.get("assays", [])
         if not assays:
             result.warnings.append(f"{study_id}: No assays found")
         else:
@@ -179,16 +229,87 @@ class ISAJsonValidator:
                     result.is_valid = False
 
         # Validate materials
-        materials = study.get("materials", {})
+        materials = full_study.get("materials", {})
         if not materials:
             result.warnings.append(f"{study_id}: No materials found")
 
+        # Validate factor references (Fix 1): every factorValue category
+        # @id used by a study-level sample must be declared in
+        # studyFactors.  Previously samples referenced "#factor/treatment"
+        # (rule-engine key) while studyFactors declared
+        # "#factor/treatment_compound", leaving dangling factor references.
+        declared_factors = {
+            f.get("@id", "") for f in full_study.get("studyFactors", [])
+        }
+        for sample in materials.get("samples", []) if isinstance(materials, dict) else []:
+            if not isinstance(sample, dict):
+                continue
+            for fv in sample.get("factorValues", []) or []:
+                cat = (fv.get("category") or {}).get("@id", "")
+                if cat and declared_factors and cat not in declared_factors:
+                    result.warnings.append(
+                        f"{study_id}: Sample {sample.get('@id', '?')} references "
+                        f"undeclared factor {cat}"
+                    )
+
         # Validate protocols
-        protocols = study.get("protocols", [])
+        protocols = full_study.get("protocols", [])
         if not protocols:
             result.warnings.append(f"{study_id}: No protocols found")
 
         return result
+
+    def _resolve_full_study(
+        self,
+        study: Dict[str, Any],
+        investigation_dir: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """
+        Resolve the full study content for a study reference.
+
+        Lightweight references (stubs without the full-study fields) are
+        resolved to ``studies/<id>/study.json`` relative to
+        *investigation_dir* (candidate locations tried in order: the
+        ``filename`` field, the ``identifier``/``@id`` stem).  When the
+        reference already carries the full fields, or the file cannot be
+        resolved/read, the dict itself is returned unchanged.  An unmarked
+        dict (no ``filename`` and no ``@id``) is not a recognisable stub and
+        is validated as a full study.
+
+        Args:
+            study: Study data (full study dict or lightweight reference)
+            investigation_dir: Directory containing the investigation JSON
+
+        Returns:
+            The full study dict (resolved from disk) or the input dict
+        """
+        full_fields = ("assays", "materials", "protocols", "processSequence")
+        if any(field_ in study for field_ in full_fields):
+            return study
+        if not (study.get("filename") or study.get("@id")):
+            # Not a recognisable lightweight reference.
+            return study
+        if investigation_dir is None:
+            return study
+
+        study_id = study.get("identifier") or study.get("@id", "")
+        candidates = []
+        filename = study.get("filename", "")
+        if filename:
+            candidates.append(Path(filename))
+        if study_id:
+            candidates.append(Path("studies") / study_id / "study.json")
+        for candidate in candidates:
+            study_file = (investigation_dir / candidate).resolve()
+            if study_file.is_file():
+                try:
+                    with open(study_file, "r", encoding="utf-8") as f:
+                        full_study = json.load(f)
+                except (OSError, json.JSONDecodeError):
+                    return study
+                if isinstance(full_study, dict):
+                    return full_study
+        return study
 
     def _validate_assay(self, assay: Dict[str, Any], assay_id: str) -> ValidationResult:
         """
@@ -312,10 +433,15 @@ class DataFileValidator:
             investigation = investigation_data.get("investigation", investigation_data)
             investigation_dir = Path(investigation_path).parent
 
-            # Validate files in each study and assay
+            # Validate files in each study and assay.  The investigation JSON
+            # holds lightweight study references; the full studies (and their
+            # dataFiles) live in ``studies/<id>/study.json`` — resolve them
+            # (mirror of ISAJsonValidator._resolve_full_study) so this layer
+            # no longer reports "Validated 0 files" (defect S11).
             studies = investigation.get("studies", [])
             for study in studies:
-                study_results = self._validate_study_files(study, investigation_dir)
+                resolved = self._resolve_full_study(study, investigation_dir)
+                study_results = self._validate_study_files(resolved, investigation_dir)
                 file_results.extend(study_results)
 
             # Check for missing files
@@ -338,6 +464,39 @@ class DataFileValidator:
             result.errors.append(f"Error validating files: {e}")
 
         return result, file_results
+
+    def _resolve_full_study(
+        self, study: Dict[str, Any], investigation_dir: Path
+    ) -> Dict[str, Any]:
+        """Resolve a lightweight study reference to ``studies/<id>/study.json``.
+
+        Mirrors :meth:`ISAJsonValidator._resolve_full_study`: a stub without
+        the full-study fields is loaded from disk relative to the
+        investigation directory; anything else is returned unchanged.
+        """
+        full_fields = ("assays", "materials", "protocols", "processSequence")
+        if any(field in study for field in full_fields):
+            return study
+        if not (study.get("filename") or study.get("@id") or study.get("identifier")):
+            return study
+        study_id = study.get("identifier") or study.get("@id", "")
+        candidates = []
+        filename = study.get("filename", "")
+        if filename:
+            candidates.append(Path(filename))
+        if study_id:
+            candidates.append(Path("studies") / study_id / "study.json")
+        for candidate in candidates:
+            study_file = (investigation_dir / candidate).resolve()
+            if study_file.is_file():
+                try:
+                    with open(study_file, "r", encoding="utf-8") as handle:
+                        full_study = json.load(handle)
+                except (OSError, json.JSONDecodeError):
+                    return study
+                if isinstance(full_study, dict):
+                    return full_study
+        return study
 
     def _validate_study_files(
         self, study: Dict[str, Any], investigation_dir: Path
@@ -415,6 +574,12 @@ class DataFileValidator:
             investigation_dir / filename,
             investigation_dir / "studies" / study_id / "assays" / assay_id / filename,
             investigation_dir / "studies" / study_id / filename,
+            investigation_dir / "studies" / study_id / "files" / "original" / filename,
+            investigation_dir / "studies" / study_id / "files" / "converted" / filename,
+            # ELN attachment binaries live beside the record XML
+            # (Group-4 defect S16: parity must cover ``eln/attachments``).
+            investigation_dir / "studies" / study_id / "eln" / filename,
+            investigation_dir / "studies" / study_id / "eln" / "attachments" / filename,
             investigation_dir / "data" / filename,
         ]
 
@@ -422,9 +587,27 @@ class DataFileValidator:
             if path.exists():
                 return str(path)
 
-        # Try recursive search
-        for path in investigation_dir.rglob(filename):
-            return str(path)
+        # Authoritative study-local fallbacks by basename: a dataFile name is
+        # folder-relative ("attachments/<file>") while the binary lives in
+        # the study's own original/converted/eln tree.
+        study_root = investigation_dir / "studies" / study_id
+        basename = Path(filename).name
+        for path in (
+            study_root / "files" / "original" / basename,
+            study_root / "files" / "converted" / basename,
+            study_root / "eln" / "attachments" / basename,
+            study_root / "eln" / basename,
+        ):
+            if path.is_file():
+                return str(path)
+
+        # Recursive search is restricted to the study itself: a same-named
+        # file in a DIFFERENT study must never satisfy a dangling reference
+        # (Group-5 defect 44622: dangling dataFiles were masked by a
+        # global rglob).
+        if study_root.is_dir():
+            for path in study_root.rglob(basename):
+                return str(path)
 
         return None
 

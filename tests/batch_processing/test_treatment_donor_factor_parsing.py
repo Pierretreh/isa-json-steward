@@ -132,12 +132,13 @@ class TestTreatmentDonorFactorRule:
         # Six distinct treatment conditions across the 8 files.
         assert len(factor_values["treatment"]) == 6
 
-        # concentration is a factor and its values carry units.
+        # concentration is a factor and its values carry units (units are
+        # lower-cased on normalisation, so accept "um"/"mm" as well).
         assert "concentration" in factor_values
         for conc in factor_values["concentration"]:
-            assert conc.endswith("uM") or conc.endswith(
-                "mM"
-            ), f"concentration '{conc}' must carry units"
+            assert conc.endswith(("uM", "um", "mM", "mm")), (
+                f"concentration '{conc}' must carry units"
+            )
 
     def test_eight_unique_combinations(self, synthetic_profile):
         exp = self._exp()

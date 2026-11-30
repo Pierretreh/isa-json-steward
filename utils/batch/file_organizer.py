@@ -8,6 +8,7 @@ for ISA-JSON format, ensuring files are placed in the correct locations.
 import json
 import logging
 import shutil
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -16,6 +17,91 @@ from utils.batch.format_converter import ConversionResult
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+def copy2_with_retry(
+    source: "Path | str",
+    dest: "Path | str",
+    retries: int = 3,
+    delay: float = 0.5,
+    log: Optional[logging.Logger] = None,
+) -> bool:
+    """
+    Copy a file with ``shutil.copy2``, retrying on ``PermissionError``.
+
+    NTFS reparse-point / antivirus locks can make a file briefly
+    unreadable; instead of aborting the whole run, try opening the file
+    ``retries`` times with a short sleep between attempts.
+
+    Args:
+        source: Source file path
+        dest: Destination file path
+        retries: Number of attempts (>= 1)
+        delay: Seconds to sleep between attempts (grows linearly)
+        log: Optional logger; errors are logged here (module logger by default)
+
+    Returns:
+        True if the copy succeeded, False if all attempts failed
+    """
+    log = log or logger
+    dest_path = Path(dest)
+    # Ensure the destination parent exists up front: file names may be
+    # subfolder-relative (e.g. ``FACS/sample.fcs``) and the parent tree is
+    # not always created by the caller before the copy is attempted.
+    try:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        log.warning("Could not create destination parent %s: %s", dest_path.parent, e)
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            shutil.copy2(source, dest)
+            return True
+        except PermissionError as e:
+            if attempt < retries:
+                log.warning(
+                    "PermissionError copying %s -> %s (attempt %d/%d), retrying: %s",
+                    source,
+                    dest,
+                    attempt,
+                    retries,
+                    e,
+                )
+                time.sleep(delay * attempt)
+            else:
+                log.error(
+                    "Giving up on copying %s -> %s after %d attempts: %s",
+                    source,
+                    dest,
+                    retries,
+                    e,
+                )
+        except FileNotFoundError as e:
+            # WinError 3: a parent directory of the destination was missing
+            # (e.g. a subfolder-relative file name).  Retry briefly — the
+            # caller creates parents, but a concurrent organizer pass may
+            # still be racing on the same tree.
+            if attempt < retries:
+                log.warning(
+                    "FileNotFoundError copying %s -> %s (attempt %d/%d), retrying: %s",
+                    source,
+                    dest,
+                    attempt,
+                    retries,
+                    e,
+                )
+                time.sleep(delay * attempt)
+            else:
+                log.error(
+                    "Giving up on copying %s -> %s after %d attempts: %s",
+                    source,
+                    dest,
+                    retries,
+                    e,
+                )
+        except OSError as e:
+            log.error("Error copying %s -> %s: %s", source, dest, e)
+            return False
+    return False
 
 
 class FileOrganizer:
@@ -84,8 +170,13 @@ class FileOrganizer:
         lightweight_inv = dict(investigation_json)
         lightweight_inv["studies"] = lightweight_studies
 
-        # Save lightweight investigation JSON
+        # Save lightweight investigation JSON.  Merge with an existing index
+        # first: incremental runs (e.g. E1-E10 followed by E11-E25) must not
+        # orphan the previous run's study references.
         investigation_file = investigation_path / f"{self.investigation_id}.json"
+        lightweight_inv["studies"] = self._merge_study_references(
+            investigation_file, lightweight_studies, investigation_path / "studies"
+        )
         with open(investigation_file, "w", encoding="utf-8") as f:
             json.dump(lightweight_inv, f, indent=2, default=str)
 
@@ -95,7 +186,234 @@ class FileOrganizer:
         for study in studies:
             self._organize_study(conversion_results, investigation_path, study, data_root=data_root)
 
+        # Post-organize parity assertion (Group-2 defect 10): every dataFile and
+        # every ledger ``copied`` entry must exist on disk.  A mismatch is
+        # logged and recorded in ``file_parity.json`` (never silently ignored).
+        self.verify_study_files(investigation_path, studies)
+
+        # Final layout: everything study-related lives in the study folder.
+        # The converter's staging tree (``<output_dir>/converted``) is a
+        # transient copy of the originals/converted files — now that every
+        # study has its own ``files/original`` + ``files/converted`` (plus
+        # the metadata sidecars), move the audit manifest into the
+        # investigation and remove the staging tree so no duplicate copies
+        # remain.
+        self._finalize_layout(output_path, investigation_path)
+
         return str(investigation_path)
+
+    def verify_study_files(
+        self, investigation_path: Path, studies: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Assert every dataFile / ledger-copied attachment exists on disk.
+
+        Runs after organization (Group-2 defect 10: ledgers claimed ``copied``
+        while ``eln/attachments/`` was empty for some studies).  Writes
+        ``file_parity.json`` at the investigation root and logs each miss, so
+        a silent copy failure is surfaced instead of trusted.
+        """
+        inv = Path(investigation_path)
+        missing: List[Dict[str, str]] = []
+        checked = 0
+        for study in studies:
+            if not isinstance(study, dict):
+                continue
+            sid = str(
+                study.get("identifier")
+                or str(study.get("@id", "")).rsplit("/", 1)[-1]
+            )
+            study_path = inv / "studies" / sid
+            if not study_path.is_dir():
+                continue
+            present_names = {p.name for p in study_path.rglob("*") if p.is_file()}
+            data_names: set = set()
+            for assay in study.get("assays") or []:
+                for data_file in assay.get("dataFiles") or []:
+                    if isinstance(data_file, dict):
+                        name = data_file.get("name") or data_file.get("filename")
+                        if name:
+                            data_names.add(str(name))
+            for name in sorted(data_names):
+                checked += 1
+                # A dataFile name is folder-relative: inline images live in
+                # ``files/original/``, attachment binaries in
+                # ``eln/attachments/`` and ``files/original/attachments/``.
+                # Check those exact locations first, then fall back to the
+                # basename (legacy inventories).
+                rel = Path(name.replace("\\", "/"))
+                candidates = (
+                    study_path / "files" / "original" / rel,
+                    study_path / "files" / "converted" / rel,
+                    study_path / "eln" / rel,
+                )
+                if not any(candidate.is_file() for candidate in candidates):
+                    if rel.name not in present_names:
+                        missing.append(
+                            {"study": sid, "kind": "dataFile", "name": name}
+                        )
+            ledger_path = study_path / "eln" / "attachment_ledger.json"
+            if ledger_path.is_file():
+                try:
+                    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    ledger = {}
+                # The ledger stores per-attachment records with
+                # ``present``/``copied`` flags (Group-4 defect S1: the old
+                # check read a ``copied`` *list* that never existed, so the
+                # attachment half of the parity contract was dead code).
+                attachment_names: List[str] = []
+                for record in ledger.get("attachments") or []:
+                    if not isinstance(record, dict):
+                        continue
+                    if record.get("copied") or record.get("present"):
+                        file_name = record.get("fileName") or record.get("name")
+                        if file_name:
+                            attachment_names.append(str(file_name))
+                for name in ledger.get("copied") or []:
+                    if isinstance(name, str):
+                        attachment_names.append(name)
+                for name in attachment_names:
+                    checked += 1
+                    target = study_path / "eln" / "attachments" / name
+                    if not target.is_file():
+                        missing.append(
+                            {"study": sid, "kind": "attachment", "name": str(name)}
+                        )
+        result = {"ok": not missing, "checked": checked, "missing": missing}
+        try:
+            (inv / "file_parity.json").write_text(
+                json.dumps(result, indent=2), encoding="utf-8"
+            )
+        except OSError as exc:  # pragma: no cover - defensive
+            self.logger.warning("Could not write file parity report: %s", exc)
+        for item in missing:
+            self.logger.warning(
+                "Missing %s for %s: %s", item["kind"], item["study"], item["name"]
+            )
+        return result
+
+    def _finalize_layout(self, output_path: Path, investigation_path: Path) -> None:
+        """Collapse the converter's staging tree into the investigation.
+
+        ``FormatConverter.batch_convert_folder`` writes a staging tree at
+        ``<output_dir>/converted`` (``original/``, ``converted/`` and
+        ``conversion_manifest.json``).  That tree is a transient working
+        copy: every study already owns its files in
+        ``studies/<id>/files/original|converted`` (including the metadata
+        sidecars).  Moving the manifest into the investigation keeps the
+        audit trail while the staging tree itself is removed, so the final
+        layout has no duplicate copies:
+
+            investigations/
+              inv_ukf/
+                inv_ukf.json
+                conversion_manifest.json
+                directory_manifest.json
+                studies/<id>/study.json + files/...
+        """
+        staging = output_path / "converted"
+        manifest = staging / "conversion_manifest.json"
+        if manifest.exists():
+            try:
+                shutil.copy2(manifest, investigation_path / "conversion_manifest.json")
+                self.logger.info(
+                    "Moved conversion manifest to %s",
+                    investigation_path / "conversion_manifest.json",
+                )
+            except OSError as e:
+                self.logger.warning(f"Could not move conversion manifest: {e}")
+        if staging.exists():
+            try:
+                shutil.rmtree(staging)
+                self.logger.info(f"Removed staging tree {staging}")
+            except OSError as e:
+                self.logger.warning(f"Could not remove staging tree {staging}: {e}")
+
+    def _merge_study_references(
+        self,
+        investigation_file: Path,
+        new_studies: List[Dict[str, Any]],
+        studies_dir: Path,
+    ) -> List[Dict[str, Any]]:
+        """Merge study references for the lightweight investigation index.
+
+        Incremental batch runs must not replace the index: references from a
+        previous run that are not part of the current batch are preserved,
+        otherwise the index would only list the latest run's studies.  Study
+        directories on disk that carry a ``study.json`` but are referenced by
+        neither the existing index nor the current batch (orphaned by an
+        earlier non-merging run) are re-registered from the ``study.json``
+        content.
+
+        Dedupe by ``identifier`` (falling back to ``@id``).  On a collision
+        the fresh reference wins; existing entries keep their position and
+        new references are appended.  A missing or unreadable index yields
+        the new references unchanged (first-run behaviour).
+        """
+        try:
+            with open(investigation_file, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            existing_studies: List[Dict[str, Any]] = []
+        else:
+            if isinstance(existing, dict) and isinstance(existing.get("studies"), list):
+                existing_studies = [s for s in existing["studies"] if isinstance(s, dict)]
+            else:
+                existing_studies = []
+
+        def _key(study: Dict[str, Any]) -> str:
+            return study.get("identifier") or study.get("@id") or ""
+
+        new_keys = {_key(s) for s in new_studies if isinstance(s, dict)}
+        known_keys = {_key(s) for s in existing_studies} | new_keys
+
+        merged: List[Dict[str, Any]] = []
+        for study in existing_studies:
+            if _key(study) in new_keys:
+                # Replaced by the fresh reference for this study.
+                continue
+            merged.append(study)
+        merged.extend(new_studies)
+
+        # Re-register orphaned study directories (study.json on disk but no
+        # index reference anywhere).
+        for reference in self._references_from_study_directories(studies_dir):
+            if _key(reference) in known_keys:
+                continue
+            known_keys.add(_key(reference))
+            merged.append(reference)
+        return merged
+
+    def _references_from_study_directories(self, studies_dir: Path) -> List[Dict[str, Any]]:
+        """Build study references from ``studies/<id>/study.json`` on disk.
+
+        Sorted by path for deterministic output.  Directories without a
+        readable ``study.json`` are skipped.
+        """
+        references: List[Dict[str, Any]] = []
+        if not studies_dir.is_dir():
+            return references
+        for study_file in sorted(studies_dir.glob("*/study.json")):
+            try:
+                with open(study_file, "r", encoding="utf-8") as f:
+                    study = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(study, dict):
+                continue
+            study_id = study.get("identifier") or study_file.parent.name
+            references.append(
+                {
+                    "@id": f"#study/{study_id}",
+                    "filename": f"studies/{study_id}",
+                    "identifier": study_id,
+                    "title": study.get("title", ""),
+                    "description": study.get("description", ""),
+                    "submissionDate": study.get("submissionDate", ""),
+                    "publicReleaseDate": study.get("publicReleaseDate", ""),
+                }
+            )
+        return references
 
     def _organize_study(
         self,
@@ -144,17 +462,145 @@ class FileOrganizer:
         original_path.mkdir(parents=True, exist_ok=True)
         converted_path.mkdir(parents=True, exist_ok=True)
 
+        # Provenance: copy the ELN record XML to studies/<id>/eln/ (never into
+        # files/original — it is not a data file, plan risk R10).  The record
+        # path comes from the sibling ``<folder>.eln.json`` sidecar written by
+        # ``utils.batch.eln_archive``.
+        self._copy_eln_record(study, study_path, data_root)
+
         # Collect all data files from all assays in this study
         all_data_files = []
         for assay in study.get("assays", []):
             all_data_files.extend(assay.get("dataFiles", []))
 
+        # The experiment folder name (study comment) locates loose metadata
+        # documents (lab-book XML exports, ``*_form.xml``) that are not
+        # sidecars of any data file but must stay represented in the tree.
+        exp_folder = next(
+            (
+                c.get("value", "")
+                for c in study.get("comments", [])
+                if c.get("name") == "Original folder name"
+            ),
+            "",
+        )
+
         # Copy original and converted files
         self._organize_study_files(
-            conversion_results, all_data_files, original_path, converted_path, data_root
+            conversion_results, all_data_files, original_path, converted_path, data_root,
+            experiment_folder=exp_folder,
         )
 
         return str(study_path)
+
+    def _copy_eln_record(
+        self,
+        study: Dict[str, Any],
+        study_path: Path,
+        data_root: Optional[str],
+    ) -> None:
+        """Copy a study's ELN record XML into ``studies/<id>/eln/``.
+
+        The sidecar sits beside the payload folder in the staging root;
+        ``record_xml`` carries the absolute source path of the record.  This
+        runs post-organization so the record is never mistaken for a payload
+        or data file.  Non-fatal: a missing/unreadable record only warns.
+        """
+        if not data_root:
+            return
+        exp_folder = next(
+            (
+                c.get("value", "")
+                for c in study.get("comments", [])
+                if c.get("name") == "Original folder name"
+            ),
+            "",
+        )
+        if not exp_folder:
+            return
+        sidecar = Path(data_root) / f"{exp_folder}.eln.json"
+        if not sidecar.is_file():
+            return
+        try:
+            with open(sidecar, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            self.logger.warning("Unreadable ELN sidecar %s: %s", sidecar, exc)
+            return
+        if not isinstance(data, dict):
+            return
+        record = data.get("record_xml") or ""
+        if not record:
+            return
+        source = Path(record)
+        if not source.is_file():
+            self.logger.warning("ELN record XML missing: %s", source)
+            return
+        eln_dir = study_path / "eln"
+        eln_dir.mkdir(parents=True, exist_ok=True)
+        dest = eln_dir / source.name
+        if not dest.exists():
+            if copy2_with_retry(source, dest, log=self.logger):
+                self.logger.info("Copied ELN record: %s", dest)
+            else:
+                self.logger.warning("Skipped ELN record (unreadable): %s", source)
+
+        # Attachment binaries that are present in the export are copied next
+        # to the provenance record plus a JSON ledger.  They remain outside
+        # ``dataFiles`` here; the generator is the authority on MIME routing
+        # (xlsx -> fluorescence, pptx -> microscopy/FRAP, docx -> documentation)
+        # and has already listed them by the time this runs.
+        records = [r for r in (data.get("attachment_records") or []) if isinstance(r, dict)]
+        copied: List[str] = []
+        for record in records:
+            file_name = str(record.get("fileName") or "")
+            if not file_name or not record.get("present"):
+                continue
+            # Never copy the record XML / form XML as an attachment again.
+            if file_name.endswith(".xml"):
+                continue
+            att_source = source.parent / file_name
+            if not att_source.is_file():
+                continue
+            att_dir = eln_dir / "attachments"
+            att_dir.mkdir(parents=True, exist_ok=True)
+            att_dest = att_dir / file_name
+            if not att_dest.exists() and copy2_with_retry(
+                att_source, att_dest, log=self.logger
+            ):
+                copied.append(file_name)
+        ledger = {
+            "schema": "isa-inm/eln-attachment-ledger/1",
+            "docId": data.get("docId", ""),
+            "studyId": data.get("studyId", ""),
+            "title": data.get("title", ""),
+            "record_xml": source.name,
+            "attachments": records,
+            "missing_binaries": list(data.get("missing_binaries") or []),
+            "copied": copied,
+        }
+        ledger_path = eln_dir / "attachment_ledger.json"
+        try:
+            with open(ledger_path, "w", encoding="utf-8") as handle:
+                json.dump(ledger, handle, indent=2, ensure_ascii=False)
+        except OSError as exc:
+            self.logger.warning("Could not write ELN ledger %s: %s", ledger_path, exc)
+        if copied:
+            self.logger.info("Copied %d ELN attachment(s)", len(copied))
+        # The data files listed by the generator live under
+        # ``files/original/attachments/`` too, so the data_file validation
+        # layer resolves them (they are real payload, unlike the record XML).
+        original_att = study_path / "files" / "original" / "attachments"
+        for record in records:
+            file_name = str(record.get("fileName") or "")
+            if not file_name or not record.get("present") or file_name.endswith(".xml"):
+                continue
+            att_source = source.parent / file_name
+            if not att_source.is_file():
+                continue
+            original_att.mkdir(parents=True, exist_ok=True)
+            if not (original_att / file_name).exists():
+                copy2_with_retry(att_source, original_att / file_name, log=self.logger)
 
     def _organize_study_files(
         self,
@@ -163,6 +609,7 @@ class FileOrganizer:
         original_path: Path,
         converted_path: Path,
         data_root: Optional[str] = None,
+        experiment_folder: Optional[str] = None,
     ) -> None:
         """
         Copy original and converted data files into study subfolders.
@@ -174,37 +621,143 @@ class FileOrganizer:
             converted_path: Path to files/converted/ directory
             data_root: Root directory of source data files for copying
         """
+        # Scope the (global) conversion result list to this study's experiment
+        # folder.  Different experiments can share identical relative
+        # subpaths (e.g. F2 and F3 both contain
+        # ``1h/22 100.tif_files/22 100.tif``), so an unscoped path-suffix
+        # match silently copied another experiment's bytes into this study's
+        # tree.  The generator records the source folder name on the study
+        # ("Original folder name"), which is what ``experiment_folder`` is.
+        if experiment_folder:
+            marker = f"/{experiment_folder}/"
+            conversion_results = [
+                r
+                for r in conversion_results
+                if marker in Path(r.source_file).as_posix()
+            ]
+
         for data_file in data_files:
             filename = data_file.get("name", "")
             if not filename:
                 continue
 
-            # Try to find the source file in conversion results
+            # Try to find the source file in conversion results.
+            # Data-file names carry the subfolder-relative path (the generator
+            # preserves it so same-named files in different subfolders do not
+            # collide), so a bare basename comparison silently missed every
+            # path-named file and its converted/metadata artifacts were lost
+            # with the staging tree.  Match by path-suffix first, basename as
+            # the flat-name fallback, and also pick up the "<file>_metadata.xml"
+            # sidecar of each matched file.
+            fn_norm = filename.replace("\\", "/")
+            fn_base = Path(filename).name
+            has_dir = "/" in fn_norm
             source_found = False
             for result in conversion_results:
                 source_name = Path(result.source_file).name
-                if source_name == filename:
-                    # Copy original file
+                src_norm = Path(result.source_file).as_posix()
+                # When the data-file name carries a subfolder path, match on
+                # that full path only.  A bare-basename fallback would let a
+                # same-named file from ANOTHER folder win (real datasets reuse
+                # names like ``grüner Kanal.tif`` / ``Medium.tif_metadata.xml``
+                # across timepoints with different bytes), putting the wrong
+                # bytes under this file's path.
+                is_primary = src_norm.endswith("/" + fn_norm) or (
+                    not has_dir and source_name == filename
+                )
+                is_sidecar = src_norm.endswith("/" + fn_norm + "_metadata.xml") or (
+                    not has_dir and source_name == fn_base + "_metadata.xml"
+                )
+                if not (is_primary or is_sidecar):
+                    continue
+
+                if is_primary:
+                    # Copy original file (retry on PermissionError — one
+                    # unreadable file must not abort all studies)
                     source = Path(result.source_file)
                     if source.exists():
-                        dest = original_path / source_name
+                        dest = original_path / filename
+                        dest.parent.mkdir(parents=True, exist_ok=True)
                         if not dest.exists():
-                            shutil.copy2(source, dest)
-                            self.logger.info(f"Copied original: {source_name}")
-                        source_found = True
+                            if copy2_with_retry(source, dest, log=self.logger):
+                                self.logger.info(f"Copied original: {filename}")
+                            else:
+                                self.logger.warning(f"Skipped original (unreadable): {filename}")
+                    source_found = True
 
-                    # Copy converted file
-                    if result.target_file and Path(result.target_file).exists():
-                        converted_name = Path(result.target_file).name
-                        dest = converted_path / converted_name
+                if is_sidecar:
+                    # Keep the sidecar's original XML next to its image so
+                    # every input file remains represented in the study tree.
+                    source = Path(result.source_file)
+                    if source.exists():
+                        rel_sidecar = fn_norm + "_metadata.xml"
+                        dest = original_path / rel_sidecar
+                        dest.parent.mkdir(parents=True, exist_ok=True)
                         if not dest.exists():
-                            shutil.copy2(result.target_file, dest)
+                            if copy2_with_retry(source, dest, log=self.logger):
+                                self.logger.info(f"Copied metadata XML: {rel_sidecar}")
+                            else:
+                                self.logger.warning(
+                                    f"Skipped metadata XML (unreadable): {rel_sidecar}"
+                                )
+
+                # Copy converted file
+                if result.target_file and Path(result.target_file).exists():
+                    converted_name = Path(result.target_file).name
+                    dest = converted_path / converted_name
+                    if not dest.exists():
+                        if copy2_with_retry(result.target_file, dest, log=self.logger):
                             self.logger.info(f"Copied converted: {converted_name}")
-                    break
+                        else:
+                            self.logger.warning(f"Skipped converted (unreadable): {converted_name}")
+
+                # Copy the metadata sidecar (if any) next to the
+                # converted file so the study folder is self-contained
+                # (layout restructure: no flat global metadata dump).
+                if result.metadata_file and Path(result.metadata_file).exists():
+                    meta_name = Path(result.metadata_file).name
+                    meta_dest = converted_path / meta_name
+                    if not meta_dest.exists():
+                        if copy2_with_retry(result.metadata_file, meta_dest, log=self.logger):
+                            self.logger.info(f"Copied metadata: {meta_name}")
+                        else:
+                            self.logger.warning(f"Skipped metadata (unreadable): {meta_name}")
 
             # If not found in conversion results, try data_root
             if not source_found and data_root:
                 self._copy_from_data_root(filename, original_path, data_root)
+
+        # Loose metadata documents (lab-book XML exports, ``*_form.xml``)
+        # live at the experiment root and are not sidecars of any data file.
+        # Copy their originals + converted JSON so no input file is silently
+        # dropped from the organized tree.
+        if experiment_folder:
+            marker = f"/{experiment_folder}/"
+            for result in conversion_results:
+                src_norm = Path(result.source_file).as_posix()
+                if marker not in src_norm:
+                    continue
+                src_rel = src_norm.split(marker, 1)[1]
+                if not src_rel.lower().endswith(".xml"):
+                    continue
+                source = Path(result.source_file)
+                dest = original_path / src_rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if source.exists() and not dest.exists():
+                    if copy2_with_retry(source, dest, log=self.logger):
+                        self.logger.info(f"Copied metadata document: {src_rel}")
+                    else:
+                        self.logger.warning(
+                            f"Skipped metadata document (unreadable): {src_rel}"
+                        )
+                if result.target_file and Path(result.target_file).exists():
+                    tdest = converted_path / Path(result.target_file).name
+                    if not tdest.exists():
+                        copy2_with_retry(result.target_file, tdest, log=self.logger)
+                if result.metadata_file and Path(result.metadata_file).exists():
+                    mdest = converted_path / Path(result.metadata_file).name
+                    if not mdest.exists():
+                        copy2_with_retry(result.metadata_file, mdest, log=self.logger)
 
     def _copy_from_data_root(self, filename: str, original_path: Path, data_root: str) -> None:
         """
@@ -223,8 +776,10 @@ class FileOrganizer:
         for candidate in data_root_path.rglob(filename):
             dest = original_path / filename
             if not dest.exists():
-                shutil.copy2(candidate, dest)
-                self.logger.info(f"Copied original from data_root: {filename}")
+                if copy2_with_retry(candidate, dest, log=self.logger):
+                    self.logger.info(f"Copied original from data_root: {filename}")
+                else:
+                    self.logger.warning(f"Skipped original from data_root (unreadable): {filename}")
                 return
 
     def _organize_assay(
@@ -291,12 +846,12 @@ class FileOrganizer:
         if target_file and Path(target_file).exists():
             # Copy converted file to assay directory
             dest_path = assay_path / filename
-            shutil.copy2(target_file, dest_path)
+            copy2_with_retry(target_file, dest_path, log=self.logger)
 
             # Copy metadata file if exists
             if result.metadata_file and Path(result.metadata_file).exists():
                 metadata_dest = assay_path / f"{Path(filename).stem}_metadata.json"
-                shutil.copy2(result.metadata_file, metadata_dest)
+                copy2_with_retry(result.metadata_file, metadata_dest, log=self.logger)
 
             self.logger.info(f"Organized file: {filename}")
             return str(dest_path)
@@ -410,7 +965,7 @@ class FileOrganizer:
             if result.metadata_file and Path(result.metadata_file).exists():
                 dest_name = Path(result.metadata_file).name
                 dest_path = metadata_path / dest_name
-                shutil.copy2(result.metadata_file, dest_path)
+                copy2_with_retry(result.metadata_file, dest_path, log=self.logger)
 
         # Create metadata index
         metadata_index = {

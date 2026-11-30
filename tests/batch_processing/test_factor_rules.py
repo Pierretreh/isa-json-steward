@@ -137,7 +137,9 @@ class TestValueMapAndSuffix:
         )
         assert result is not None
         factor_values, _ = result
-        assert "0,1uM" in factor_values.get("concentration", set())
+        # Value is normalised (decimal comma -> dot, glued unit lower-cased)
+        # so "0,1uM" and "0.1um" de-duplicate to the same key.
+        assert "0.1um" in factor_values.get("concentration", set())
 
     @pytest.mark.unit
     def test_custom_value_map(self):
@@ -280,7 +282,8 @@ class TestScanSubfolders:
         assert result is not None
         factor_values, _ = result
         assert "MBP" in factor_values.get("treatment", set())
-        assert "10uM" in factor_values.get("concentration", set())
+        # Glued unit is lower-cased on normalisation, so "10uM" -> "10um".
+        assert "10um" in factor_values.get("concentration", set())
 
     @pytest.mark.unit
     def test_subfolders_ignored_when_not_enabled(self):

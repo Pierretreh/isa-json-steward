@@ -21,7 +21,8 @@
       "fcs_enrichment": true,
       "live_dead_measurement_type": {
         "annotationValue": "toxicity test",
-        "termSource": "OBI"
+        "termSource": "OBI",
+        "termAccession": "http://purl.obolibrary.org/obo/OBI_0003583"
       }
     },
     "calcein": {
@@ -51,6 +52,23 @@
       "protocols": ["assay dapi staining assay"],
       "file_extensions": [".czi", ".tif", ".tiff", ".png", ".jpg", ".xml"],
       "name_keywords": ["dapi", "tunel", "gfap"]
+    },
+    "endotoxin": {
+      "name": "Endotoxin (LAL) assay",
+      "measurement_type": {
+        "annotationValue": "endotoxin measurement",
+        "termSource": "OBI",
+        "termAccession": "http://purl.obolibrary.org/obo/OBI_0003583"
+      },
+      "technology_type": {
+        "annotationValue": "endotoxin measurement",
+        "termSource": "OBI",
+        "termAccession": "http://purl.obolibrary.org/obo/OBI_0003583"
+      },
+      "protocols": ["assay endotoxin assay"],
+      "file_extensions": [".xlsx", ".xls", ".csv"],
+      "name_keywords": ["endotoxin", "lal", "rfc", "nat mat", "chromogenic"],
+      "_note": "Chromogenic endotoxin (LAL / rFC) measurement by plate reader. Mapped to the generic OBI 'measurement' term (OBI_0003583) because no dedicated endotoxin assay term exists in OBI; the clear 'endotoxin measurement' label keeps it distinct from microscopy."
     }
   }
 }

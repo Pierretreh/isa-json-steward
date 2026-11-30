@@ -364,7 +364,10 @@ class FileManager:
                     )
                     files.append(file_meta)
         elif study_data:
-            # Simple format: files are in assays[i].files
+            # Simple format: files are in assays[i].files.  Bare ISA-JSON
+            # study dicts (converted datasets, e.g. inv_ukf) instead carry
+            # assays[i].dataFiles at the top level -- route them through the
+            # same ISA->metadata conversion as the wrapped format.
             assays = study_data.get("assays", [])
             for assay in assays:
                 assay_name = assay.get("name", "")
@@ -375,6 +378,19 @@ class FileManager:
                         file_meta["entity_type"] = "assay"
                     if "entity_id" not in file_meta:
                         file_meta["entity_id"] = assay_name
+                    files.append(file_meta)
+
+                data_files = assay.get("dataFiles", [])
+                if data_files and not assay_name:
+                    assay_id = assay.get("@id", "")
+                    if "#" in assay_id:
+                        assay_name = assay_id.split("#")[-1].replace("assay_", "").replace("_", " ")
+                    else:
+                        assay_name = assay_id
+                for data_file in data_files:
+                    file_meta = self._convert_isa_file_to_meta(
+                        data_file, assay_name, investigation_id, study_id
+                    )
                     files.append(file_meta)
 
         # Apply filters
@@ -582,6 +598,18 @@ class FileManager:
         data_file_name = data_file.get("name", "")
         data_file_id = data_file.get("@id", "")
 
+        # "Original file" comment distinguishes the original set from
+        # converted counterparts in converted datasets (e.g. inv_ukf).
+        file_set = ""
+        for comment in data_file.get("comments", []):
+            if comment.get("name") == "Original file":
+                flag = str(comment.get("value", "")).strip().lower()
+                if flag in ("true", "yes", "1"):
+                    file_set = "original"
+                elif flag in ("false", "no", "0"):
+                    file_set = "converted"
+                break
+
         file_meta = {
             "file_id": (
                 data_file_id.split("_")[-1]
@@ -599,6 +627,7 @@ class FileManager:
             "upload_date": datetime.now().isoformat(),
             "file_size_bytes": file_size,
             "isa_type": isa_type,
+            "file_set": file_set,
         }
 
         return file_meta

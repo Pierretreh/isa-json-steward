@@ -12,6 +12,7 @@ when a profile omits them — keeping the scanner usable with minimal
 profiles while remaining fully profile-driven.
 """
 
+import difflib
 import json
 import logging
 import re
@@ -54,6 +55,12 @@ class FileInventory:
     xml_files: List[str] = field(default_factory=list)
     png_files: List[str] = field(default_factory=list)
     jpg_files: List[str] = field(default_factory=list)
+    # GAP-6: dedicated categories for slide-scanner / Leica / GraphPad files
+    # (previously lumped into ``other_files``).
+    lif_files: List[str] = field(default_factory=list)
+    lifext_files: List[str] = field(default_factory=list)
+    pzfx_files: List[str] = field(default_factory=list)
+    ndpi_files: List[str] = field(default_factory=list)
     other_files: List[str] = field(default_factory=list)
 
     def get_all_files(self) -> List[str]:
@@ -68,6 +75,10 @@ class FileInventory:
             + self.xml_files
             + self.png_files
             + self.jpg_files
+            + self.lif_files
+            + self.lifext_files
+            + self.pzfx_files
+            + self.ndpi_files
             + self.other_files
         )
 
@@ -122,6 +133,138 @@ class FolderMetadata:
     raw_metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+class FolderSelectionError(ValueError):
+    """Raised when a folder-selection spec does not match any experiment folder.
+
+    Attributes:
+        unknown: The specs that could not be resolved.
+        suggestions: Closest candidate folder names per unknown spec.
+    """
+
+    def __init__(self, unknown: List[str], suggestions: Dict[str, List[str]]):
+        self.unknown = list(unknown)
+        self.suggestions = {name: list(cands) for name, cands in suggestions.items()}
+        super().__init__(
+            "Unknown experiment folder(s): "
+            + ", ".join(self.unknown)
+            + (
+                " (closest matches: "
+                + ", ".join(c for cands in self.suggestions.values() for c in cands)
+                + ")"
+                if any(self.suggestions.values())
+                else ""
+            )
+        )
+
+
+def resolve_folder_selection(
+    data_root,
+    experiment_pattern,
+    folder_names: Optional[List[str]] = None,
+    exclude_folder_names: Optional[List[str]] = None,
+) -> tuple[list[Path], list[str], dict[str, list[str]]]:
+    """Resolve folder-selection specs to concrete candidate directories.
+
+    Matching semantics (GAP-3):
+
+    * Case-INSENSITIVE throughout.
+    * A spec is either an *exact folder name* (spaces/umlauts preserved,
+      e.g. ``E9_ Explant_Calcein_Sora 5 und 50``) or an *E-number*
+      (``^E\\d+$``, e.g. ``E105``) matched against the pattern's capture
+      group.
+    * ``folder_names`` selects; ``exclude_folder_names`` removes from the
+      selection.  Unknown *inclusion* specs are reported (with closest-match
+      suggestions via :func:`difflib.get_close_matches`, cutoff 0.6, n=3);
+      unknown exclusion specs are logged and ignored.
+    * Both arguments ``None`` → all candidates (current behavior).
+
+    Args:
+        data_root: Directory containing the experiment folders.
+        experiment_pattern: Compiled ``re.Pattern`` or pattern string
+            (compiled case-insensitively) identifying experiment folders.
+        folder_names: Inclusion specs (see above).
+        exclude_folder_names: Exclusion specs (see above).
+
+    Returns:
+        Tuple of (selected directories in candidate order, unknown specs,
+        suggestions per unknown spec).
+    """
+    root = Path(data_root)
+    pattern = (
+        experiment_pattern
+        if isinstance(experiment_pattern, re.Pattern)
+        else re.compile(experiment_pattern, re.IGNORECASE)
+    )
+
+    candidates: list[Path] = []
+    if root.exists() and root.is_dir():
+        candidates = [
+            p for p in sorted(root.iterdir()) if p.is_dir() and pattern.match(p.name)
+        ]
+
+    by_name: dict[str, Path] = {p.name.lower(): p for p in candidates}
+    by_num: dict[str, Path] = {}
+    if pattern.groups:
+        for p in candidates:
+            m = pattern.match(p.name)
+            if m is not None and m.group(1) is not None:
+                by_num.setdefault(m.group(1), p)
+    by_num_lower: dict[str, Path] = {num.lower(): p for num, p in by_num.items()}
+
+    def _match(spec: str) -> Optional[Path]:
+        spec = spec.strip()
+        key = spec.lower()
+        if key in by_name:
+            return by_name[key]
+        # Generic capture-group id: ``E105`` for the default ``^E(\\d+)``
+        # pattern, but also profile overrides such as ``INM81930`` for
+        # ``^(INM\\d+)`` (a materialized ELN record folder).  The group value
+        # is matched case-insensitively so a lower-case id spec still works.
+        if key in by_num_lower:
+            return by_num_lower[key]
+        num = re.match(r"^[Ee](\d+)$", spec)
+        if num and num.group(1) in by_num:
+            return by_num[num.group(1)]
+        return None
+
+    specs = [s for s in (folder_names or []) if s and s.strip()]
+    excluded = [s for s in (exclude_folder_names or []) if s and s.strip()]
+
+    if not specs and not excluded:
+        return candidates, [], {}
+
+    excluded_dirs = set()
+    for spec in excluded:
+        hit = _match(spec)
+        if hit is not None:
+            excluded_dirs.add(hit)
+        else:
+            logger.warning("Exclusion spec matched no experiment folder: %s", spec)
+
+    selected_names = set()
+    unknown: list[str] = []
+    suggestions: dict[str, list[str]] = {}
+    for spec in specs:
+        hit = _match(spec)
+        if hit is not None:
+            selected_names.add(hit.name)
+        else:
+            unknown.append(spec)
+            suggestions[spec] = difflib.get_close_matches(
+                spec, list(by_name), n=3, cutoff=0.6
+            )
+
+    if not specs:
+        # Exclusions only: keep everything else.
+        return [p for p in candidates if p not in excluded_dirs], [], {}
+
+    return [
+        p
+        for p in candidates
+        if p.name in selected_names and p not in excluded_dirs
+    ], unknown, suggestions
+
+
 class FolderScanner:
     """Scanner for discovering experiment folders."""
 
@@ -148,12 +291,28 @@ class FolderScanner:
         else:
             self._pattern, self._group = get_profile().get_experiment_folder_pattern()
 
-    def scan_experiments(self) -> List[FolderMetadata]:
+    def scan_experiments(
+        self,
+        folder_names: Optional[List[str]] = None,
+        exclude_folder_names: Optional[List[str]] = None,
+    ) -> List[FolderMetadata]:
         """
         Scan for experiment folders in the data root.
 
+        Args:
+            folder_names: Optional selection of folders to include (GAP-3).
+                Each spec is an exact folder name (case-insensitive) or an
+                E-number (``E105``) matched against the experiment id.
+                ``None`` = include all candidates (current behavior).
+            exclude_folder_names: Optional folders to exclude (same matching
+                rules); removed from the selection.
+
         Returns:
             List of folder metadata for each experiment
+
+        Raises:
+            FolderSelectionError: When any ``folder_names`` spec matches no
+                candidate (with closest-match suggestions).
         """
         experiments: List[FolderMetadata] = []
 
@@ -161,17 +320,39 @@ class FolderScanner:
             self.logger.error(f"Data root does not exist: {self.data_root}")
             return experiments
 
+        if folder_names or exclude_folder_names:
+            selected_dirs, unknown, suggestions = resolve_folder_selection(
+                self.data_root,
+                self._pattern,
+                folder_names=folder_names,
+                exclude_folder_names=exclude_folder_names,
+            )
+            for name in unknown:
+                self.logger.error(
+                    "Unknown experiment folder: %s (closest matches: %s)",
+                    name,
+                    ", ".join(suggestions.get(name, [])) or "none",
+                )
+            if unknown:
+                raise FolderSelectionError(unknown, suggestions)
+            selected_dirs_set = {p for p in selected_dirs}
+        else:
+            selected_dirs_set = None  # None = scan everything (legacy behavior)
+
         # Scan for experiment folders matching the configured pattern
         for item in self.data_root.iterdir():
             if item.is_dir():
                 # Check if folder name matches the configured experiment pattern.
-                if self._pattern.match(item.name):
-                    metadata = self._extract_folder_metadata(item)
-                    if metadata:
-                        experiments.append(metadata)
-                        self.logger.info(
-                            f"Found experiment: {metadata.experiment_id} - {metadata.experiment_name}"  # noqa: E501
-                        )
+                if not self._pattern.match(item.name):
+                    continue
+                if selected_dirs_set is not None and item not in selected_dirs_set:
+                    continue
+                metadata = self._extract_folder_metadata(item)
+                if metadata:
+                    experiments.append(metadata)
+                    self.logger.info(
+                        f"Found experiment: {metadata.experiment_id} - {metadata.experiment_name}"  # noqa: E501
+                    )
 
         self.logger.info(f"Total experiments found: {len(experiments)}")
         return experiments
@@ -256,6 +437,11 @@ class FolderScanner:
 
         for item in folder_path.rglob("*"):
             if item.is_file():
+                # Excel temporary/lock files (``~$...``) are not data (Fix 7):
+                # they exist while a workbook is open and must not be
+                # enumerated as data files (e.g. ``~$Auswertung Endotoxin.xlsx``).
+                if item.name.startswith("~$"):
+                    continue
                 suffix = item.suffix.lower()
                 relative_path = str(item.relative_to(folder_path))
 
@@ -279,6 +465,14 @@ class FolderScanner:
                     inventory.png_files.append(relative_path)
                 elif suffix == ".jpg" or suffix == ".jpeg":
                     inventory.jpg_files.append(relative_path)
+                elif suffix == ".lif":
+                    inventory.lif_files.append(relative_path)
+                elif suffix in (".lifext", ".xlef", ".lof", ".xlif", ".xsl"):
+                    inventory.lifext_files.append(relative_path)
+                elif suffix == ".pzfx":
+                    inventory.pzfx_files.append(relative_path)
+                elif suffix == ".ndpi":
+                    inventory.ndpi_files.append(relative_path)
                 else:
                     inventory.other_files.append(relative_path)
 
@@ -512,6 +706,10 @@ class FolderScanner:
                         "xml_files": exp.file_inventory.xml_files,
                         "png_files": exp.file_inventory.png_files,
                         "jpg_files": exp.file_inventory.jpg_files,
+                        "lif_files": exp.file_inventory.lif_files,
+                        "lifext_files": exp.file_inventory.lifext_files,
+                        "pzfx_files": exp.file_inventory.pzfx_files,
+                        "ndpi_files": exp.file_inventory.ndpi_files,
                         "other_files": exp.file_inventory.other_files,
                     }
                     if exp.file_inventory

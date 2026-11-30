@@ -341,6 +341,21 @@ class ExperimentClassifier:
                 elif indicator in [".xlsx", ".xls"] and file_inventory.xlsx_files:
                     matches += len(file_inventory.xlsx_files)
                     type_files.extend(file_inventory.xlsx_files)
+                else:
+                    # Generic extension match for indicators without a
+                    # dedicated inventory category (.png, .jpg, .csv, ...).
+                    # Previously these configured indicators were silently
+                    # ignored, so e.g. a profile whose ``frap`` type lists
+                    # ".csv" never got credit for its CSV files and a
+                    # ".png"-based FACS type could not corroborate its plots.
+                    hits = [
+                        n
+                        for n in file_inventory.get_all_files()
+                        if n.lower().endswith(indicator.lower())
+                    ]
+                    if hits:
+                        matches += len(hits)
+                        type_files.extend(hits)
 
             if matches > 0:
                 # Normalize confidence based on total files
@@ -488,6 +503,144 @@ class ExperimentClassifier:
         if len(structure_types) == 1 and structure_types[0] != default_type:
             return structure_types[0]
         return None
+
+    def classify_assay_set_from_files(
+        self,
+        file_names: List[str],
+        subfolder_names: Optional[List[str]] = None,
+        folder_name: Optional[str] = None,
+    ) -> List[str]:
+        """Classify the assay set from ACTUAL file types (not name keywords).
+
+        Name keywords alone spawn phantom assays (a folder named
+        "Explant_DAPI_FACS_Sorafenib" implies DAPI data that may not exist).
+        File types are the ground truth:
+
+        * ``.fcs`` files -> ``facs`` (flow cytometry),
+        * rich image files (``.czi``/``.tiff``/``.tif``/``.ndpi``/``.lif``)
+          -> a name-refined microscopy assay (``tunel``/``dapi``/
+          ``he_staining``/``gfap``/``calcein``), or plain ``microscopy``
+          when the names carry no assay keyword,
+        * ``.png``/``.jpg`` only -> ``microscopy`` (exported thumbnails),
+        * ``.xlsx``/``.csv`` only -> ``data`` (spreadsheet measurements).
+
+        Args:
+            file_names: File names (with or without extensions / paths).
+            subfolder_names: Subdirectory names to include in the scan.
+
+        Returns:
+            Ordered, de-duplicated list of assay keys.
+        """
+        names = list(file_names or []) + list(subfolder_names or [])
+        lower = [n.lower() for n in names]
+        joined = "\n".join(lower)
+        keys: List[str] = []
+
+        def _add(key: str) -> None:
+            if key and key not in keys:
+                keys.append(key)
+
+        has_fcs = any(n.endswith(".fcs") for n in lower)
+        rich_exts = (".czi", ".tiff", ".tif", ".ndpi", ".lif", ".lifext")
+        has_rich = any(n.endswith(e) for n in lower for e in rich_exts)
+        has_png_jpg = any(n.endswith(e) for n in lower for e in (".png", ".jpg", ".jpeg"))
+        has_spreadsheet = any(n.endswith(e) for n in lower for e in (".xlsx", ".csv", ".xls"))
+
+        # Endotoxin / LAL: chromogenic endotoxin measurement by plate reader
+        # (rFC Kit, NAT MAT KIT).  Detected when the folder/file names carry
+        # an endotoxin keyword together with a measurement table
+        # (.xlsx/.csv).  Takes precedence over the image/spreadsheet
+        # heuristics so an endotoxin experiment is not misclassified as
+        # fluorescence microscopy (Fix 1 / E117, E123, E127).
+        folder_lower = (folder_name or "").lower()
+        endotoxin_joined = joined + "\n" + folder_lower
+        endotoxin_kw = (
+            "endotoxin" in endotoxin_joined
+            or "chromogenic" in endotoxin_joined
+            or "nat mat" in endotoxin_joined
+            or re.search(r"(?<![a-z])rfc(?![a-z])", endotoxin_joined)
+            or re.search(r"(?<![a-z])lal(?![a-z])", endotoxin_joined)
+        )
+        if endotoxin_kw and has_spreadsheet:
+            _add("endotoxin")
+            return keys
+
+        # Profile-defined assay types (e.g. the GLUE profile's ``frap``):
+        # the hardcoded keyword set below covers only the core assay
+        # vocabulary, so a profile-defined type could never win over the
+        # generic ``microscopy`` fallback.  Match the profile's type keywords
+        # against the file/subfolder names and map them to canonical assay
+        # keys via ``type_name_aliases``.  Folder names are intentionally NOT
+        # scanned here (same anti-phantom rule as the core heuristics).
+        profile_keys: List[str] = []
+        try:
+            from utils.config_loader import get_profile
+
+            _profile = get_profile()
+            _aliases = _profile.get_type_name_aliases()
+            for _type_name, _keywords in (_profile.get_type_keywords() or {}).items():
+                _key = _aliases.get(_type_name, _type_name)
+                if _key in profile_keys:
+                    continue
+                if any(kw and kw.lower() in joined for kw in _keywords or []):
+                    profile_keys.append(_key)
+        except Exception:  # noqa: BLE001 - profile access is best effort
+            profile_keys = []
+        has_recognizable = has_fcs or has_rich or has_png_jpg or has_spreadsheet
+
+        if has_fcs:
+            _add("facs")
+        if has_rich:
+            # Independent checks: a folder can hold several distinct refined
+            # assays (e.g. E19 has BOTH a ``TUNEL/`` and an ``H & E -
+            # Staining/`` subfolder with rich files).  Fall back to plain
+            # ``microscopy`` only when no assay keyword is present.
+            matched = False
+            # Western blot: the folder name carries the ``wb`` token and the
+            # files are band scans (``Proteine_..._GAPDH/NFkB_...``) (Fix 4 /
+            # E69).  Checked FIRST so a WB plate is not misclassified as
+            # plain fluorescence microscopy.
+            folder_lower = (folder_name or "").lower()
+            if (
+                re.search(r"(?<![0-9a-z])wb(?![0-9a-z])", folder_lower)
+                and any(k in joined for k in ("proteine", "gapdh", "nfkb"))
+            ):
+                _add("wb")
+                matched = True
+            if "tunel" in joined:
+                _add("tunel")
+                matched = True
+            if "dapi" in joined:
+                _add("dapi")
+                matched = True
+            if "h&e" in joined or "h & e" in joined or "h und e" in joined:
+                _add("he_staining")
+                matched = True
+            if "gfap" in joined:
+                _add("gfap")
+                matched = True
+            if "calcein" in joined:
+                _add("calcein")
+                matched = True
+            if not matched and not profile_keys:
+                _add("microscopy")
+        # Plot/thumbnail images only trigger ``microscopy`` when there is NO
+        # flow data and NO rich image data (Fix 7): a FACS folder full of
+        # exported plots would otherwise spawn a spurious second "microscopy"
+        # assay duplicating the facs assay's files.
+        if not has_fcs and not has_rich and has_png_jpg and not profile_keys:
+            _add("microscopy")
+        if not has_fcs and not has_rich and not has_png_jpg and has_spreadsheet:
+            _add("data")
+
+        # Register the profile-defined types that matched (see above).  Only
+        # when recognizable measurement files exist — a name-only call must
+        # keep its historic result so tests relying on the fallback stay put.
+        if has_recognizable:
+            for key in profile_keys:
+                _add(key)
+
+        return keys
 
     def suggest_template(self, experiment_type) -> str:
         """

@@ -3,10 +3,84 @@ ISA-JSON Preview Helpers for the ISA-JSON Data Steward GUI.
 
 Provides utility functions to resolve ISA-JSON @id references to human-readable
 names and to extract formatted preview data for materials, assays, and files.
+
+Format tolerance: the helpers accept both the complete ISA-JSON wrapper
+(``{"studies": [study, ...]}``) and the bare study dict used by converted
+datasets such as ``inv_ukf`` (top-level ``assays`` / ``materials`` /
+``studyFactors``).  Single-object ``derivesFrom`` values (a dict instead of
+the spec's list) and ``unit``-bearing factor values are normalized here.
 """
 
 import html
 from typing import Optional
+
+
+def _as_ref_list(value) -> list:
+    """Normalize an ISA-JSON reference field to a list.
+
+    The ISA spec types ``derivesFrom`` as an array, but converted datasets
+    may store a single reference dict (``{"@id": ...}``).  Callers should
+    never have to know the difference (and must never slice a dict).
+    """
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    return [value]
+
+
+def _short_accession(term_accession: str) -> str:
+    """Compact an OBO-style URI to its ``PREFIX_LOCAL`` id.
+
+    ``http://purl.obolibrary.org/obo/OBI_0000916`` -> ``OBI_0000916``.
+    Non-URI accessions are returned unchanged.
+    """
+    accession = str(term_accession or "")
+    if "/" in accession:
+        accession = accession.rstrip("/").split("/")[-1]
+    return accession
+
+
+def format_unit(unit, include_accession: bool = True) -> str:
+    """Render an ISA-JSON unit annotation as ``micromolar [UO_0000026]``.
+
+    Accepts the spec's annotation dict (``annotationValue`` / ``termSource``
+    / ``termAccession``), a plain string, or ``None``.  Non-dict values are
+    stringified so callers never have to branch on the shape.
+    """
+    if not unit:
+        return ""
+    if not isinstance(unit, dict):
+        return str(unit)
+    name = str(unit.get("annotationValue", "") or "")
+    if include_accession:
+        accession = _short_accession(unit.get("termAccession", ""))
+        if accession:
+            return f"{name} [{accession}]" if name else accession
+    return name
+
+
+def format_value_with_unit(value, include_accession: bool = True) -> str:
+    """Render an ISA-JSON value object, appending its unit when present.
+
+    Handles the spec's value shapes: a primitive, an ontology annotation
+    (``{"annotationValue": ...}``), or a measured value
+    (``{"value": 2, "unit": {...}}``).  Unit annotations are rendered via
+    :func:`format_unit`, e.g. ``2 micromolar [UO_0000026]``.
+    """
+    if not isinstance(value, dict):
+        return str(value)
+    text = str(value.get("annotationValue", value.get("value", "")))
+    unit = value.get("unit")
+    unit_text = format_unit(unit, include_accession=include_accession)
+    if unit_text:
+        text = f"{text} {unit_text}" if text else unit_text
+    return text
+
+
+# Caps for the study preview sections (huge converted studies stay readable).
+_MAX_SAMPLE_ROWS = 50
+_MAX_FACTOR_VALUES = 25
 
 
 class ISAJsonPreviewHelper:
@@ -31,9 +105,11 @@ class ISAJsonPreviewHelper:
         self.study_data = study_data
         self._study: Optional[dict] = None
         self._materials_by_id: dict = {}
+        self._material_kinds: dict = {}
         self._factors_by_id: dict = {}
         self._characteristic_categories_by_id: dict = {}
         self._protocols_by_id: dict = {}
+        self._protocols_by_name: dict = {}
         self._datafiles_by_id: dict = {}
         self._assays_by_name: dict = {}
         self._processes_by_id: dict = {}
@@ -57,18 +133,16 @@ class ISAJsonPreviewHelper:
 
         # Index materials (sources, samples, otherMaterials)
         materials = study.get("materials", {})
-        for source in materials.get("sources", []):
-            mid = source.get("@id", "")
-            if mid:
-                self._materials_by_id[mid] = source
-        for sample in materials.get("samples", []):
-            mid = sample.get("@id", "")
-            if mid:
-                self._materials_by_id[mid] = sample
-        for other in materials.get("otherMaterials", []):
-            mid = other.get("@id", "")
-            if mid:
-                self._materials_by_id[mid] = other
+        for material_type, key in (
+            ("source", "sources"),
+            ("sample", "samples"),
+            ("otherMaterial", "otherMaterials"),
+        ):
+            for material in materials.get(key, []):
+                mid = material.get("@id", "")
+                if mid:
+                    self._materials_by_id[mid] = material
+                    self._material_kinds[mid] = material_type
 
         # Also index materials from within assays
         for assay in study.get("assays", []):
@@ -78,8 +152,11 @@ class ISAJsonPreviewHelper:
                 if mid and mid not in self._materials_by_id:
                     self._materials_by_id[mid] = sample
 
-        # Index factors
-        for factor in study.get("factors", []):
+        # Index factors -- converted datasets (e.g. inv_ukf) store them under
+        # "studyFactors" while GUI-exported ISA-JSON uses "factors"; accept
+        # both so factor-value references resolve to human-readable names.
+        factor_defs = study.get("factors") or study.get("studyFactors") or []
+        for factor in factor_defs:
             fid = factor.get("@id", "")
             if fid:
                 self._factors_by_id[fid] = factor
@@ -90,11 +167,15 @@ class ISAJsonPreviewHelper:
             if cid:
                 self._characteristic_categories_by_id[cid] = cat
 
-        # Index protocols
+        # Index protocols (by @id and by human name -- converted datasets
+        # reference a protocol by its name, e.g. {"@id": "sample collection"})
         for protocol in study.get("protocols", []):
             pid = protocol.get("@id", "")
             if pid:
                 self._protocols_by_id[pid] = protocol
+            pname = str(protocol.get("name", "") or "")
+            if pname:
+                self._protocols_by_name[pname.lower()] = protocol
 
         # Index data files from all assays
         for assay in study.get("assays", []):
@@ -206,6 +287,51 @@ class ISAJsonPreviewHelper:
         df = self._datafiles_by_id.get(datafile_id, {})
         return str(df.get("name", datafile_id))
 
+    # --- Indexed lookups (O(1); used by the Process Sequence page) ---
+
+    def get_material(self, material_id: str) -> Optional[dict]:
+        """Return the material dict for an ``@id`` (or ``None``)."""
+        return self._materials_by_id.get(material_id)
+
+    def get_material_kind(self, material_id: str) -> str:
+        """Return ``source`` / ``sample`` / ``otherMaterial`` for an ``@id``."""
+        return self._material_kinds.get(material_id, "")
+
+    def get_datafile(self, datafile_id: str) -> Optional[dict]:
+        """Return the data-file dict for an ``@id`` (or ``None``)."""
+        return self._datafiles_by_id.get(datafile_id)
+
+    def get_protocol(self, protocol_ref: str) -> Optional[dict]:
+        """Return a protocol by ``@id`` or by human name (case-insensitive)."""
+        if not protocol_ref:
+            return None
+        protocol = self._protocols_by_id.get(protocol_ref)
+        if protocol is None:
+            protocol = self._protocols_by_name.get(str(protocol_ref).lower())
+        return protocol
+
+    def resolve_reference(self, ref_id: str) -> tuple:
+        """Resolve an ISA-JSON ``@id`` to ``(display_name, kind)``.
+
+        Searches materials, assay data files and protocols through the
+        prebuilt indexes (O(1) per lookup).  Returns ``("", "")`` when the
+        reference is unknown so callers can humanize the fragment instead of
+        showing a raw ``@id``.
+        """
+        if not ref_id:
+            return ("", "")
+        material = self._materials_by_id.get(ref_id)
+        if material:
+            kind = self._material_kinds.get(ref_id, "material")
+            return (str(material.get("name", "")), kind)
+        datafile = self._datafiles_by_id.get(ref_id)
+        if datafile:
+            return (str(datafile.get("name", "")), "data file")
+        protocol = self._protocols_by_id.get(ref_id)
+        if protocol:
+            return (str(protocol.get("name", "")), "protocol")
+        return ("", "")
+
     def resolve_assay_for_datafile(self, datafile_name: str) -> Optional[dict]:
         """
         Find which assay a data file belongs to (by name).
@@ -291,7 +417,7 @@ class ISAJsonPreviewHelper:
                 lines.append(f'<td style="padding: 2px 0;">{value_str}</td></tr>')
             lines.append("</table><br>")
 
-        # Factor Values
+        # Factor Values (unit-bearing values render as "2 micromolar [UO_0000026]")
         factor_values = material.get("factorValues", [])
         if factor_values:
             lines.append("<b>Factor Values:</b><br>")
@@ -300,21 +426,17 @@ class ISAJsonPreviewHelper:
                 cat_ref = fv.get("category", {})
                 cat_id = cat_ref.get("@id", "") if isinstance(cat_ref, dict) else str(cat_ref)
                 factor_name = self.resolve_factor_name(cat_id)
-                value_obj = fv.get("value", {})
-                if isinstance(value_obj, dict):
-                    value = value_obj.get("annotationValue", str(value_obj))
-                else:
-                    value = str(value_obj)
+                value_str = self._factor_value_display(fv)
                 lines.append(
                     f'<tr><td style="padding: 2px 8px 2px 0; color: #666;">{self._escape(factor_name)}:</td>'  # noqa: E501
                 )
                 lines.append(
-                    f'<td style="padding: 2px 0; font-weight: bold;">{self._escape(value)}</td></tr>'  # noqa: E501
+                    f'<td style="padding: 2px 0; font-weight: bold;">{self._escape(value_str)}</td></tr>'  # noqa: E501
                 )
             lines.append("</table><br>")
 
-        # Derives From
-        derives_from = material.get("derivesFrom", [])
+        # Derives From (may be a single reference dict in converted datasets)
+        derives_from = _as_ref_list(material.get("derivesFrom"))
         if derives_from:
             lines.append("<b>Derives From:</b><br>")
             lines.append('<ul style="margin-top: 2px;">')
@@ -644,19 +766,94 @@ class ISAJsonPreviewHelper:
                 lines.append(f"<li>{display}</li>")
             lines.append("</ul>")
 
-        # Factors
-        factors = study.get("factors", [])
-        if factors:
-            lines.append(f"<b>Factors ({len(factors)}):</b><br>")
+        # Samples (count + per-sample factor values, capped for readability)
+        materials = study.get("materials") or {}
+        samples = materials.get("samples", [])
+        if samples:
+            lines.append(f"<b>Samples ({len(samples)}):</b><br>")
+            lines.append(
+                '<table style="margin-left: 8px; border-collapse: collapse; width: 100%;">'
+            )
+            lines.append('<tr style="color: #666; font-size: 11px;">')
+            lines.append('<td style="padding: 2px 8px 2px 0;"><b>Sample</b></td>')
+            lines.append('<td style="padding: 2px 8px;"><b>Source</b></td>')
+            lines.append('<td style="padding: 2px 0;"><b>Factor Values</b></td></tr>')
+            for sample in samples[:_MAX_SAMPLE_ROWS]:
+                fv_texts = [
+                    f"{self._factor_label(fv)}={self._factor_value_display(fv, include_accession=False)}"  # noqa: E501
+                    for fv in sample.get("factorValues", [])
+                ]
+                sources = ", ".join(
+                    self.resolve_material_name(
+                        d.get("@id", "") if isinstance(d, dict) else str(d)
+                    )
+                    for d in _as_ref_list(sample.get("derivesFrom"))
+                )
+                lines.append("<tr>")
+                lines.append(
+                    f'<td style="padding: 2px 8px 2px 0;">{self._escape(str(sample.get("name", "")))}</td>'  # noqa: E501
+                )
+                lines.append(
+                    f'<td style="padding: 2px 8px; color: #666;">{self._escape(sources)}</td>'
+                )
+                lines.append(
+                    f'<td style="padding: 2px 0; font-size: 11px;">{self._escape("; ".join(fv_texts))}</td>'  # noqa: E501
+                )
+                lines.append("</tr>")
+            if len(samples) > _MAX_SAMPLE_ROWS:
+                lines.append(
+                    f'<tr><td colspan="3" style="padding: 2px 0; color: #888;">'
+                    f"... and {len(samples) - _MAX_SAMPLE_ROWS} more samples</td></tr>"
+                )
+            lines.append("</table><br>")
+
+        # Factors (definitions + the values actually observed on samples)
+        factor_defs = study.get("factors") or study.get("studyFactors") or []
+        if factor_defs:
+            observed = self._factor_values_by_category(samples)
+            lines.append(f"<b>Factors ({len(factor_defs)}):</b><br>")
             lines.append('<ul style="margin-top: 2px;">')
-            for factor in factors:
+            for factor in factor_defs:
                 fname = factor.get("factorName", "")
-                ftype = factor.get("factorType", {})
+                ftype = factor.get("factorType", {}) or {}
                 ftype_val = ftype.get("annotationValue", "") if isinstance(ftype, dict) else ""
+                ftype_acc = (
+                    _short_accession(ftype.get("termAccession", ""))
+                    if isinstance(ftype, dict)
+                    else ""
+                )
                 display = self._escape(fname)
-                if ftype_val and ftype_val != fname:
-                    display += f' <span style="color: #666;">({self._escape(ftype_val)})</span>'
+                type_bits = [b for b in (self._escape(ftype_val), self._escape(ftype_acc)) if b]
+                if type_bits:
+                    display += f' <span style="color: #666;">({" / ".join(type_bits)})</span>'
+                values = observed.get(factor.get("@id", ""), [])
+                if values:
+                    shown = ", ".join(self._escape(v) for v in values[:_MAX_FACTOR_VALUES])
+                    if len(values) > _MAX_FACTOR_VALUES:
+                        shown += f", ... (+{len(values) - _MAX_FACTOR_VALUES} more)"
+                    display += f'<br><span style="font-size: 11px;">values: {shown}</span>'
                 lines.append(f"<li>{display}</li>")
+            lines.append("</ul>")
+
+        # Assays (measurement / technology types with ontology accessions)
+        assays = study.get("assays", [])
+        if assays:
+            lines.append(f"<b>Assays ({len(assays)}):</b><br>")
+            lines.append('<ul style="margin-top: 2px;">')
+            for assay in assays:
+                assay_name = assay.get("name") or self._get_assay_display_name(assay)
+                mt = assay.get("measurementType", {}) or {}
+                tt = assay.get("technologyType", {}) or {}
+                n_files = len(assay.get("dataFiles", []))
+                lines.append(f"<li><b>{self._escape(str(assay_name))}</b>")
+                detail = (
+                    f"measurement: {self._annotation_summary(mt)}; "
+                    f"technology: {self._annotation_summary(tt)}; "
+                    f"data files: {n_files}"
+                )
+                lines.append(
+                    f'<br><span style="color: #666; font-size: 11px;">{self._escape(detail)}</span></li>'  # noqa: E501
+                )
             lines.append("</ul>")
 
         # Protocols
@@ -715,8 +912,59 @@ class ISAJsonPreviewHelper:
 
     # --- Internal Helpers ---
 
+    @staticmethod
+    def _annotation_summary(annotation) -> str:
+        """Render an ontology annotation as ``value [PREFIX_LOCAL]``."""
+        if not isinstance(annotation, dict):
+            return str(annotation or "")
+        value = str(annotation.get("annotationValue", ""))
+        accession = _short_accession(annotation.get("termAccession", ""))
+        if value and accession:
+            return f"{value} [{accession}]"
+        return value or accession
+
+    def _factor_label(self, factor_value: dict) -> str:
+        """Compact factor label: the category @id fragment (e.g. ``treatment``).
+
+        Falls back to the resolved factor name when the category carries no
+        usable fragment.
+        """
+        cat_ref = factor_value.get("category", {})
+        cat_id = cat_ref.get("@id", "") if isinstance(cat_ref, dict) else str(cat_ref)
+        if "/" in cat_id:
+            fragment = cat_id.rstrip("/").split("/")[-1]
+            if fragment:
+                return fragment
+        return self.resolve_factor_name(cat_id) or cat_id
+
+    @staticmethod
+    def _factor_value_display(factor_value: dict, include_accession: bool = True) -> str:
+        """Render a factor value, appending its unit (``2 micromolar [UO_0000026]``)."""
+        return format_value_with_unit(factor_value.get("value", {}), include_accession)
+
+    def _factor_values_by_category(self, samples: list) -> dict:
+        """Distinct observed factor values per factor category @id."""
+        observed: dict = {}
+        for sample in samples:
+            for fv in sample.get("factorValues", []):
+                cat_ref = fv.get("category", {})
+                cat_id = cat_ref.get("@id", "") if isinstance(cat_ref, dict) else str(cat_ref)
+                display = self._factor_value_display(fv)
+                bucket = observed.setdefault(cat_id, [])
+                if display not in bucket:
+                    bucket.append(display)
+        return observed
+
     def _get_assay_display_name(self, assay: dict) -> str:
-        """Extract a display name from an assay dict."""
+        """Extract a display name from an assay dict.
+
+        Prefers the human ``name`` property (converted datasets such as
+        inv_ukf carry one); falls back to deriving a name from the ``@id``
+        fragment for GUI-exported ISA-JSON.
+        """
+        name = str(assay.get("name", "") or "")
+        if name:
+            return name
         assay_id = str(assay.get("@id", ""))
         if "#" in assay_id:
             return assay_id.split("#")[-1].replace("assay_", "").replace("_", " ")
