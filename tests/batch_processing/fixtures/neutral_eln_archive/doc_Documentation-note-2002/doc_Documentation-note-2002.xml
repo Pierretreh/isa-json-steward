@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<archivalDocument docId="2002">
+  <name>Documentation note</name>
+  <type>NORMAL</type>
+  <createdBy>analyst@example.org</createdBy>
+  <creationDate>2026-02-03T09:00:00Z</creationDate>
+  <lastModifiedDate>2026-02-03T09:30:00Z</lastModifiedDate>
+  <folderId>5002</folderId>
+  <folderName>Neutral ELN notebook</folderName>
+  <listFields>
+    <field id="200">
+      <fieldName>Data</fieldName>
+      <fieldType>TEXT</fieldType>
+      <fieldData><![CDATA[<p>Protocol note.</p>]]></fieldData>
+      <attachList>
+        <attach-info id="1">
+          <fileName>protocol.docx</fileName>
+          <name>Protocol document</name>
+          <extension>docx</extension>
+        </attach-info>
+      </attachList>
+    </field>
+  </listFields>
+</archivalDocument>

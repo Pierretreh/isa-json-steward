@@ -1,0 +1,39 @@
+{
+  "@id": "https://example.org/protocols/sample_preparation_protocol",
+  "@type": "neutral:SamplePreparationProtocol",
+  "name": "Sample preparation protocol",
+  "description": "Generic sample preparation and dilution",
+  "protocolType": {
+    "annotationValue": "creating a mixture in solution",
+    "termSource": "OBI",
+    "termAccession": "http://purl.obolibrary.org/obo/OBI_0000685"
+  },
+  "technologyPlatform": "pipette",
+  "parameters": [
+    {
+      "@id": "param_dilution_ratio",
+      "name": "dilution ratio",
+      "description": "Ratio of sample to diluent",
+      "defaultValue": "1:1"
+    }
+  ],
+  "inputs": [
+    {
+      "name": "sample solution",
+      "description": "Sample solution to prepare",
+      "materialType": "solution"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "prepared sample",
+      "description": "Prepared sample",
+      "materialType": "solution"
+    }
+  ],
+  "subdirectories": {
+    "protocol_description": "Detailed protocol documentation",
+    "parameters": "Parameter values and settings",
+    "logs": "Execution logs and notes"
+  }
+}

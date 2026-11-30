@@ -1200,9 +1200,7 @@ class TestGap3ScopedCandidateFiles:
         converter = FormatConverter()
         self._make_tree(tmp_path)
 
-        files = [
-            p for p in converter._iter_candidate_files(tmp_path, ["E1_a"]) if p.is_file()
-        ]
+        files = [p for p in converter._iter_candidate_files(tmp_path, ["E1_a"]) if p.is_file()]
 
         assert sorted(p.name for p in files) == ["a.xml", "deep.xml"]
         assert all("E1_a" in p.parts for p in files)
@@ -1237,9 +1235,7 @@ class TestGap3ScopedCandidateFiles:
         converter = FormatConverter()
         self._make_tree(tmp_path)
 
-        files = [
-            p for p in converter._iter_candidate_files(tmp_path, None) if p.is_file()
-        ]
+        files = [p for p in converter._iter_candidate_files(tmp_path, None) if p.is_file()]
 
         assert sorted(p.name for p in files) == ["a.xml", "b.xml", "deep.xml", "top.xml"]
 

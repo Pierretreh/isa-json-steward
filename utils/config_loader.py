@@ -16,13 +16,15 @@ It includes:
   around.
 """
 
+import importlib.util
 import json
 import logging
 import os
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     from importlib.metadata import version as _pkg_version
@@ -574,6 +576,38 @@ def get_url_template(template_name: str, config_path: Optional[Path] = None) -> 
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class ProfileIdentity:
+    """Immutable description of the active profile.
+
+    Returned by :meth:`ProfileLoader.get_profile_identity`.  It is the
+    stable identity used to bind generated investigations to a profile and
+    to partition per-profile caches (e.g. the ontology graph cache), without
+    leaking any project-specific vocabulary into the core.
+
+    Attributes:
+        id: Explicit ``profile.json`` ``"id"`` when present, else a slug of
+            ``name``, else ``"neutral"`` (the domain-agnostic core default).
+        name: Human-readable profile name (``""`` when absent).
+        namespace: Ontology namespace URI from the profile.
+        version: Profile version string (``""`` when absent).
+        root: Profile root directory (the project root for the core default).
+        source: Where ``profile.json`` came from — ``"profile"`` (explicit
+            profile directory), ``"core"`` (built-in defaults) or ``"none"``
+            (no ``profile.json`` found anywhere).
+        fallback_files: Config file names that were served from the core
+            defaults when the identity was first resolved.
+    """
+
+    id: str
+    name: str
+    namespace: str
+    version: str
+    root: str
+    source: str
+    fallback_files: Tuple[str, ...] = ()
+
+
 class ProfileLoader:
     """Load and provide access to all domain-specific configuration files.
 
@@ -638,6 +672,9 @@ class ProfileLoader:
         # Cached data – populated lazily
         self._profile: Optional[Dict[str, Any]] = None
         self._cache: Dict[str, Any] = {}
+        self._identity: Optional[ProfileIdentity] = None
+        # Loaded plugin modules, keyed by role name (plan section 5.1).
+        self._plugin_cache: Dict[str, Any] = {}
 
         logger.debug(
             "ProfileLoader initialised with profile_root=%s, config_dir=%s, strict=%s",
@@ -771,6 +808,61 @@ class ProfileLoader:
         """
         return list(self._fallback_files)
 
+    def _profile_source(self) -> str:
+        """Return where the active ``profile.json`` was served from.
+
+        ``"profile"`` when an explicitly supplied profile provides it,
+        ``"core"`` when it comes from the built-in ``config/`` defaults and
+        ``"none"`` when no ``profile.json`` exists in any lookup location.
+        """
+        candidates = self._candidate_paths(self._PROFILE_FILE)
+        last = len(candidates) - 1
+        for index, path in enumerate(candidates):
+            if not path.exists():
+                continue
+            if not self._profile_explicit or index == last:
+                return "core"
+            return "profile"
+        return "none"
+
+    @staticmethod
+    def _slugify_name(name: str) -> str:
+        """Return a stable lowercase slug for *name* (``"neutral"`` if empty)."""
+        slug = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
+        return slug or "neutral"
+
+    def get_profile_identity(self) -> ProfileIdentity:
+        """Return an immutable identity for the active profile.
+
+        The identity is cached per loader instance and stable across calls.
+        ``id`` is the explicit ``profile.json`` ``"id"`` when present, else a
+        slug of ``name``, else ``"neutral"``; ``source`` records whether
+        ``profile.json`` came from an explicit profile, the core defaults, or
+        was not found.  ``fallback_files`` reflects the files served from
+        the core defaults at the time the identity was first requested.
+
+        Works with no profile: the neutral core identity has
+        ``id == "neutral"`` and ``source == "core"``.
+        """
+        if self._identity is None:
+            data = self.profile
+            name = str(data.get("name") or "")
+            explicit_id = data.get("id")
+            if isinstance(explicit_id, str) and explicit_id.strip():
+                profile_id = explicit_id.strip()
+            else:
+                profile_id = self._slugify_name(name)
+            self._identity = ProfileIdentity(
+                id=profile_id,
+                name=name,
+                namespace=self.get_namespace(),
+                version=str(data.get("version") or ""),
+                root=str(self._profile_root),
+                source=self._profile_source(),
+                fallback_files=tuple(self.fallback_files),
+            )
+        return self._identity
+
     @property
     def profile(self) -> Dict[str, Any]:
         """Return the parsed ``profile.json`` metadata (cached).
@@ -899,6 +991,212 @@ class ProfileLoader:
     def get_config_dir(self) -> str:
         """Return the configured config directory (within the profile)."""
         return str(self._config_dir)
+
+    # ------------------------------------------------------------------
+    # Plugins and schema ids (plan section 5.1)
+    # ------------------------------------------------------------------
+
+    #: Role name -> module attribute that holds the plugin class.  Mirrors
+    #: ``utils.batch.plugin_api.PLUGIN_ROLES`` without importing it (keeps
+    #: this module free of a batch-package import at load time).
+    _PLUGIN_CLASS_NAMES: Dict[str, str] = {
+        "eln_parser": "ElnParser",
+        "eln_conditions": "ElnConditions",
+        "eln_semantics": "ElnSemantics",
+        "rule_helpers": "RuleHelpers",
+    }
+
+    def get_plugin(self, name: str, module_path: Optional[str] = None) -> Optional[Any]:
+        """Load and cache the profile plugin module *name*.
+
+        The module path is read from the profile's ``plugins`` block in
+        ``profile.json`` (``"plugins": {"eln_conditions": "scripts/x.py"}``)
+        and resolved relative to the profile root.  *module_path* overrides
+        the declared path.  There is no repo-root globbing: only an explicit
+        declaration loads a plugin.
+
+        Args:
+            name: Role name (e.g. ``"eln_conditions"``).
+            module_path: Optional explicit path relative to the profile root.
+
+        Returns:
+            The imported module, or ``None`` when it is not declared/found
+            and the loader is not strict.
+
+        Raises:
+            ProfileConfigError: When the loader is strict and the plugin is
+                missing, unreadable, or fails to import.
+        """
+        if name in self._plugin_cache:
+            return self._plugin_cache[name]
+
+        declared = self.profile.get("plugins")
+        declared_path = None
+        if isinstance(declared, dict):
+            declared_path = declared.get(name)
+        rel_path = module_path or declared_path
+
+        if not rel_path:
+            message = (
+                f"No plugin declared for '{name}' in profile "
+                f"{self._profile_root} (plugins block)."
+            )
+            if self.strict:
+                raise ProfileConfigError(message)
+            logger.debug(message)
+            return None
+
+        path = (self._profile_root / str(rel_path)).resolve()
+        if not path.is_file():
+            message = (
+                f"Plugin '{name}' path does not exist: {path} "
+                f"(declared in profile {self._profile_root})."
+            )
+            if self.strict:
+                raise ProfileConfigError(message)
+            logger.warning(message)
+            return None
+
+        module_name = f"isa_steward_profile_plugin_{name}"
+        try:
+            spec = importlib.util.spec_from_file_location(module_name, path)
+            if spec is None or spec.loader is None:  # pragma: no cover - defensive
+                raise ImportError(f"cannot create an import spec for {path}")
+            module = importlib.util.module_from_spec(spec)
+            # Register before exec: dataclasses resolve their defining module
+            # through ``sys.modules``.
+            sys.modules[module_name] = module
+            spec.loader.exec_module(module)
+        except Exception as exc:
+            sys.modules.pop(module_name, None)
+            message = f"Plugin '{name}' failed to load from {path}: {exc}"
+            if self.strict:
+                raise ProfileConfigError(message) from exc
+            logger.warning(message)
+            return None
+
+        self._plugin_cache[name] = module
+        logger.debug("Loaded profile plugin '%s' from %s", name, path)
+        return module
+
+    def _plugin_object(self, name: str) -> Any:
+        """Resolve role *name* to a plugin object, else the neutral default.
+
+        Resolution order for a loaded module: ``create_plugin()`` factory,
+        module-level ``PLUGIN``/``plugin`` instance, the role class
+        (``ElnParser`` …), then the module itself.  Any instantiation failure
+        is handled like a load failure (warning + neutral fallback, or raise
+        in strict mode).
+        """
+        module = self.get_plugin(name)
+        if module is None:
+            return self._neutral_plugin(name)
+
+        class_name = self._PLUGIN_CLASS_NAMES[name]
+        try:
+            factory = getattr(module, "create_plugin", None)
+            if callable(factory):
+                return factory()
+            for attr in ("PLUGIN", "plugin"):
+                candidate = getattr(module, attr, None)
+                if candidate is not None:
+                    return candidate
+            plugin_cls = getattr(module, class_name, None)
+            if isinstance(plugin_cls, type):
+                return plugin_cls()
+            if plugin_cls is not None:
+                return plugin_cls
+            return module
+        except Exception as exc:
+            message = f"Plugin '{name}' could not be instantiated: {exc}"
+            if self.strict:
+                raise ProfileConfigError(message) from exc
+            logger.warning(message)
+            return self._neutral_plugin(name)
+
+    @staticmethod
+    def _neutral_plugin(name: str) -> Any:
+        """Return the core neutral implementation for role *name*."""
+        from utils.batch.eln_defaults import (
+            NeutralElnConditions,
+            NeutralElnParser,
+            NeutralElnSemantics,
+        )
+        from utils.batch.rule_defaults import NeutralRuleHelpers
+
+        return {
+            "eln_parser": NeutralElnParser,
+            "eln_conditions": NeutralElnConditions,
+            "eln_semantics": NeutralElnSemantics,
+            "rule_helpers": NeutralRuleHelpers,
+        }[name]()
+
+    def get_eln_parser(self) -> Any:
+        """Return the active ELN parser (profile plugin or neutral default)."""
+        return self._plugin_object("eln_parser")
+
+    def get_eln_conditions(self) -> Any:
+        """Return the active ELN conditions hook (plugin or neutral default)."""
+        return self._plugin_object("eln_conditions")
+
+    def get_eln_semantics(self) -> Any:
+        """Return the active ELN semantics hooks (plugin or neutral default)."""
+        return self._plugin_object("eln_semantics")
+
+    def get_rule_helpers(self) -> Any:
+        """Return the active factor-rule helpers (plugin or neutral default)."""
+        return self._plugin_object("rule_helpers")
+
+    def get_organism_hints(self) -> List[Dict[str, Any]]:
+        """Return the profile's ordered organism-hint rules.
+
+        Reads the optional top-level ``organism_hints`` block from
+        ``profile.json``::
+
+            "organism_hints": [
+                {"organism": "rat",     "keywords": ["rat", "wistar"]},
+                {"organism": "human",   "keywords": ["hela", "hep-g2"]}
+            ]
+
+        Order matters: the first entry whose keyword occurs in the scanned
+        text wins, so higher-confidence tokens come first.  Malformed entries
+        are ignored and an absent block returns an empty list (the neutral
+        core default), leaving the caller's own fallback in place.
+        """
+        raw = self.profile.get("organism_hints")
+        result: List[Dict[str, Any]] = []
+        if isinstance(raw, list):
+            for entry in raw:
+                if not isinstance(entry, dict):
+                    continue
+                organism = entry.get("organism")
+                keywords = entry.get("keywords")
+                if not organism or not isinstance(keywords, list):
+                    continue
+                cleaned = [str(k) for k in keywords if k]
+                if cleaned:
+                    result.append({"organism": str(organism), "keywords": cleaned})
+        return result
+
+    def get_schema(self, name: str, default: Optional[str] = None) -> Optional[str]:
+        """Return the profile's schema id *name*, or *default*.
+
+        Reads the optional ``schemas`` block from ``profile.json``
+        (``"schemas": {"eln_document": "isa-steward/eln-document/1"}``).
+        Schema ids are always optional: a missing block/key returns the
+        caller's *default* rather than raising, even in strict mode.
+        """
+        schemas = self.profile.get("schemas")
+        if isinstance(schemas, dict) and name in schemas:
+            value = schemas[name]
+            if value is None:
+                return default
+            return str(value)
+        return default
+
+    def _clear_plugin_cache(self) -> None:
+        """Drop loaded plugin modules (used by tests and profile switches)."""
+        self._plugin_cache.clear()
 
     # ------------------------------------------------------------------
     # Protein / drug names
@@ -1036,12 +1334,29 @@ class ProfileLoader:
 
         Kept separate from ``type_keywords`` on purpose: those keywords drive
         the *file-based* assay detection and gating them is part of the
-        inv_ukf regression contract, while these only describe free-text
-        inference from ResearchSpace ELN records.
+        synthetic-dataset regression contract, while these only describe
+        free-text inference from ResearchSpace ELN records.  A profile that
+        declares none gets an empty map (no prose-derived assays).
         """
-        return dict(
-            self._get_section("experiment_patterns").get("eln_text_assay_keywords", {})
-        )
+        return dict(self._get_section("experiment_patterns").get("eln_text_assay_keywords", {}))
+
+    def get_glued_token_pattern(self) -> Optional[re.Pattern]:
+        """Return the profile's compiled glued-token split pattern, if any.
+
+        Some exports glue a token to the following word (``LABEL19Drug``).
+        A profile may declare ``experiment_patterns.glued_token_pattern`` (a
+        regex whose first group is the token); the generator then inserts one
+        space after group 1 before factor extraction.  No declaration means
+        names are scanned unchanged.
+        """
+        raw = self._get_section("experiment_patterns").get("glued_token_pattern")
+        if not raw:
+            return None
+        try:
+            return re.compile(str(raw))
+        except re.error as exc:  # pragma: no cover - defensive
+            logger.warning("Invalid glued_token_pattern %r: %s", raw, exc)
+            return None
 
     def get_type_file_indicators(self) -> Dict[str, List[str]]:
         """Return the type-file-indicator mapping."""
@@ -1189,6 +1504,26 @@ def get_profile(profile_path: Optional[str] = None) -> ProfileLoader:
     if _profile is None:
         _profile = ProfileLoader(profile_path)
     return _profile
+
+
+def match_organism_hint(text: str, hints: Optional[List[Dict[str, Any]]]) -> Optional[str]:
+    """Return the organism named by the first matching hint rule, else ``None``.
+
+    *hints* is the ordered list from
+    :meth:`ProfileLoader.get_organism_hints`; each entry matches when any of
+    its keywords occurs (case-insensitively) in *text*.  This is the generic
+    mechanism shared by the metadata extractor and the ISA-JSON generator —
+    the actual keywords are profile vocabulary.
+    """
+    lowered = (text or "").lower()
+    if not lowered:
+        return None
+    for entry in hints or []:
+        organism = entry.get("organism")
+        keywords = entry.get("keywords") or []
+        if organism and any(str(k).lower() in lowered for k in keywords):
+            return str(organism)
+    return None
 
 
 def set_profile(profile_path: str, strict: bool = False) -> ProfileLoader:

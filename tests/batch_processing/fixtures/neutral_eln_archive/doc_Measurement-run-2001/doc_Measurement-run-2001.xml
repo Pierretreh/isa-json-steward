@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<archivalDocument docId="2001">
+  <name>Measurement run</name>
+  <type>NORMAL</type>
+  <createdBy>analyst@example.org</createdBy>
+  <creationDate>2026-02-01T09:00:00Z</creationDate>
+  <lastModifiedDate>2026-02-02T10:00:00Z</lastModifiedDate>
+  <folderId>5001</folderId>
+  <folderName>Neutral ELN notebook</folderName>
+  <listFields>
+    <field id="100">
+      <fieldName>Data</fieldName>
+      <fieldType>TEXT</fieldType>
+      <fieldData><![CDATA[<p>The samples were prepared for measurement and incubated for 24 h. CompoundA and CompoundB were diluted in buffer before the readout.</p>
+<p>A1 (1) CompoundA 10 uM in 1% glycerol for 24 h<br>B1 (2) CompoundB 5 uM in 1% glycerol for 24 h</p>]]></fieldData>
+      <imageList>
+        <image-Info id="1">
+          <fileName>PastedImage_1.png</fileName>
+          <name>Plate layout</name>
+          <contentType>image/png</contentType>
+          <extension>png</extension>
+        </image-Info>
+      </imageList>
+      <attachList>
+        <attach-info id="2">
+          <fileName>analysis.xlsx</fileName>
+          <name>Analysis workbook</name>
+          <extension>xlsx</extension>
+        </attach-info>
+        <attach-info id="3">
+          <fileName>missing.pptx</fileName>
+          <name>Missing slides</name>
+          <extension>pptx</extension>
+        </attach-info>
+      </attachList>
+    </field>
+  </listFields>
+</archivalDocument>

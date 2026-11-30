@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from utils.config_loader import ProfileLoader, get_profile, set_profile
+from utils.config_loader import ProfileIdentity, ProfileLoader, get_profile, set_profile
 
 
 @pytest.fixture
@@ -42,7 +42,7 @@ def profile_dir(tmp_path):
             "YFP": "Yellow Fluorescent Protein",
             "MBP": "Maltose Binding Protein",
         },
-        "drug_names": {"DMSO": "DMSO", "Eylea": "Aflibercept"},
+        "drug_names": {"DMSO": "DMSO", "CompoundA": "compound A"},
     }
     (config_dir / "protein_names.json").write_text(json.dumps(proteins), encoding="utf-8")
 
@@ -566,6 +566,61 @@ class TestSingletonStrict:
         assert new.strict is True
         with pytest.raises(Exception, match="profile.json"):
             new.profile
+
+
+# ---------------------------------------------------------------------------
+# get_profile_identity(): stable, immutable profile identity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestProfileIdentity:
+    """``ProfileLoader.get_profile_identity()`` describes the active profile."""
+
+    @staticmethod
+    def _write_profile(tmp_path, payload):
+        config_dir = tmp_path / "config"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        (config_dir / "profile.json").write_text(json.dumps(payload), encoding="utf-8")
+        return tmp_path
+
+    def test_neutral_core_identity(self):
+        loader = ProfileLoader()
+        identity = loader.get_profile_identity()
+        assert isinstance(identity, ProfileIdentity)
+        assert identity.id == "neutral"
+        assert identity.name == "default"
+        assert identity.source == "core"
+        assert identity.namespace == loader.get_namespace()
+        assert identity.fallback_files == ()
+
+    def test_explicit_id_wins(self, tmp_path):
+        profile_dir = self._write_profile(
+            tmp_path,
+            {"id": "alpha", "name": "Alpha Project", "namespace": "https://example.org/a#"},
+        )
+        identity = ProfileLoader(str(profile_dir)).get_profile_identity()
+        assert identity.id == "alpha"
+        assert identity.name == "Alpha Project"
+        assert identity.source == "profile"
+
+    def test_id_falls_back_to_name_slug(self, profile_dir):
+        identity = ProfileLoader(str(profile_dir)).get_profile_identity()
+        assert identity.id == "test-profile"
+
+    def test_empty_name_falls_back_to_neutral(self, tmp_path):
+        profile_dir = self._write_profile(tmp_path, {"namespace": "https://example.org/x#"})
+        assert ProfileLoader(str(profile_dir)).get_profile_identity().id == "neutral"
+
+    def test_missing_profile_json_reports_core_source(self, tmp_path):
+        identity = ProfileLoader(str(tmp_path)).get_profile_identity()
+        assert identity.id == "neutral"
+        assert identity.source == "core"
+        assert "profile.json" in identity.fallback_files
+
+    def test_identity_is_cached(self, profile_dir):
+        loader = ProfileLoader(str(profile_dir))
+        assert loader.get_profile_identity() is loader.get_profile_identity()
 
 
 # ---------------------------------------------------------------------------

@@ -565,7 +565,7 @@ class ExperimentClassifier:
             _add("endotoxin")
             return keys
 
-        # Profile-defined assay types (e.g. the GLUE profile's ``frap``):
+        # Profile-defined assay types (e.g. a profile-specific ``frap``):
         # the hardcoded keyword set below covers only the core assay
         # vocabulary, so a profile-defined type could never win over the
         # generic ``microscopy`` fallback.  Match the profile's type keywords
@@ -601,9 +601,8 @@ class ExperimentClassifier:
             # E69).  Checked FIRST so a WB plate is not misclassified as
             # plain fluorescence microscopy.
             folder_lower = (folder_name or "").lower()
-            if (
-                re.search(r"(?<![0-9a-z])wb(?![0-9a-z])", folder_lower)
-                and any(k in joined for k in ("proteine", "gapdh", "nfkb"))
+            if re.search(r"(?<![0-9a-z])wb(?![0-9a-z])", folder_lower) and any(
+                k in joined for k in ("proteine", "gapdh", "nfkb")
             ):
                 _add("wb")
                 matched = True

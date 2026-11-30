@@ -5,20 +5,22 @@ exclude =
     .git,
     __pycache__,
     .venv,
+    .clean_copy,
     build,
     dist,
     *.egg-info,
     staging,
+    tmp,
     reports,
     crash_reports,
     investigations,
+    *-profile,
     _probe*.py,
     _tmp*.py,
     scripts/_probe*.py,
     scripts/_cpu*.py,
     scripts/tmp_*.py,
-    scripts/group11_*.py,
-    scripts/verify_inv_ukf.py
+    scripts/group11_*.py
 extend-ignore =
     # E203: whitespace before ':' — conflicts with black's formatting of slices
     E203,

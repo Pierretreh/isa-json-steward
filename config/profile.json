@@ -1,4 +1,5 @@
 {
+  "id": "neutral",
   "name": "default",
   "version": "1.0.0",
   "description": "ISA-JSON Data Steward — Default Profile",
@@ -12,5 +13,12 @@
   "templates_dir": "templates",
   "config_dir": "config",
   "min_core_version": "1.0.0",
-  "app_name": "ISA-JSON Data Steward"
+  "app_name": "ISA-JSON Data Steward",
+  "organism_hints": [],
+  "plugins": {},
+  "schemas": {
+    "eln_document": "isa-steward/eln-document/1",
+    "eln_document_index": "isa-steward/eln-document-index/1",
+    "eln_attachment_ledger": "isa-steward/eln-attachment-ledger/1"
+  }
 }

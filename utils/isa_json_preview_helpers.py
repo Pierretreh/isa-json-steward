@@ -6,8 +6,8 @@ names and to extract formatted preview data for materials, assays, and files.
 
 Format tolerance: the helpers accept both the complete ISA-JSON wrapper
 (``{"studies": [study, ...]}``) and the bare study dict used by converted
-datasets such as ``inv_ukf`` (top-level ``assays`` / ``materials`` /
-``studyFactors``).  Single-object ``derivesFrom`` values (a dict instead of
+datasets (top-level ``assays`` / ``materials`` / ``studyFactors``).
+Single-object ``derivesFrom`` values (a dict instead of
 the spec's list) and ``unit``-bearing factor values are normalized here.
 """
 
@@ -152,7 +152,7 @@ class ISAJsonPreviewHelper:
                 if mid and mid not in self._materials_by_id:
                     self._materials_by_id[mid] = sample
 
-        # Index factors -- converted datasets (e.g. inv_ukf) store them under
+        # Index factors -- converted datasets store them under
         # "studyFactors" while GUI-exported ISA-JSON uses "factors"; accept
         # both so factor-value references resolve to human-readable names.
         factor_defs = study.get("factors") or study.get("studyFactors") or []
@@ -295,7 +295,7 @@ class ISAJsonPreviewHelper:
 
     def get_material_kind(self, material_id: str) -> str:
         """Return ``source`` / ``sample`` / ``otherMaterial`` for an ``@id``."""
-        return self._material_kinds.get(material_id, "")
+        return str(self._material_kinds.get(material_id, ""))
 
     def get_datafile(self, datafile_id: str) -> Optional[dict]:
         """Return the data-file dict for an ``@id`` (or ``None``)."""
@@ -784,9 +784,7 @@ class ISAJsonPreviewHelper:
                     for fv in sample.get("factorValues", [])
                 ]
                 sources = ", ".join(
-                    self.resolve_material_name(
-                        d.get("@id", "") if isinstance(d, dict) else str(d)
-                    )
+                    self.resolve_material_name(d.get("@id", "") if isinstance(d, dict) else str(d))
                     for d in _as_ref_list(sample.get("derivesFrom"))
                 )
                 lines.append("<tr>")
@@ -958,9 +956,9 @@ class ISAJsonPreviewHelper:
     def _get_assay_display_name(self, assay: dict) -> str:
         """Extract a display name from an assay dict.
 
-        Prefers the human ``name`` property (converted datasets such as
-        inv_ukf carry one); falls back to deriving a name from the ``@id``
-        fragment for GUI-exported ISA-JSON.
+        Prefers the human ``name`` property (converted datasets carry one);
+        falls back to deriving a name from the ``@id`` fragment for
+        GUI-exported ISA-JSON.
         """
         name = str(assay.get("name", "") or "")
         if name:

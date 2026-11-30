@@ -1,0 +1,18 @@
+{
+  "@id": "https://example.org/assays/documentation_assay",
+  "@type": "neutral:DocumentationAssay",
+  "name": "Documentation assay",
+  "description": "Record-keeping / protocol documentation",
+  "measurementType": {
+    "annotationValue": "documentation",
+    "termSource": "OBI"
+  },
+  "technologyType": {
+    "annotationValue": "documentation",
+    "termSource": "OBI"
+  },
+  "technologyPlatform": "",
+  "parameters": [],
+  "inputs": [],
+  "outputs": []
+}

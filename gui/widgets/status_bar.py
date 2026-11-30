@@ -2,10 +2,13 @@
 Status bar widget for the ISA-JSON Data Steward GUI.
 """
 
+from typing import Any, Optional
+
 from PyQt6.QtCore import QRect, QTimer
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QStatusBar, QWidget
 
 from ..agent_tools.ids import set_test_id
+from ..profile_display import profile_badge, profile_tooltip
 
 
 class StatusBar(QStatusBar):
@@ -58,6 +61,19 @@ class StatusBar(QStatusBar):
         # it so the hidden bar can never intersect a sibling.
         self.progress_bar.setGeometry(QRect())
         layout.addWidget(self.progress_bar)
+
+        # Active profile label (read-only provenance; populated at startup)
+        self.profile_label = QLabel()
+        set_test_id(
+            self.profile_label,
+            "statusBar.profileLabel",
+            accessible_name="Active profile",
+        )
+        self.profile_label.setStyleSheet("color: #bdc3c7; margin-left: 10px;")
+        self.profile_label.setAccessibleDescription(
+            "Active profile identity; hover for root, source and namespace"
+        )
+        layout.addWidget(self.profile_label)
 
         # Investigation / study labels (right end of the same row)
         self.investigation_label = QLabel()
@@ -135,6 +151,16 @@ class StatusBar(QStatusBar):
         # grows into the freed space) cannot geometrically overlap it.
         self.progress_bar.setGeometry(QRect())
         self._relayout()
+
+    def set_active_profile(self, identity: Optional[Any]) -> None:
+        """Show the active profile identity (badge text + rich tooltip).
+
+        ``identity`` is a :class:`~utils.config_loader.ProfileIdentity` or a
+        mapping with the same fields.  This is the public setter used by
+        ``MainWindow`` at startup and by GUI tests.
+        """
+        self.profile_label.setText(profile_badge(identity))
+        self.profile_label.setToolTip(profile_tooltip(identity))
 
     def set_investigation(self, investigation_id: str):
         """Set the current investigation ID."""

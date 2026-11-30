@@ -13,11 +13,12 @@ empty so the GUI empty states can be exercised.
 The generator drives the real project APIs -- ``MaterialManager`` and
 ``ProcessSequenceManager`` to build the source -> process -> samples /
 otherMaterials -> assay chains, and ``ISAJsonExporter`` to produce the
-ISA-JSON document -- mirroring ``domain-profile/scripts/
-generate_test_study.py``.  Fields the exporter deliberately normalizes
-away (``materialType``, ``derivesFrom``, ``performer``, ...) are restored
-on the exported document so every field read by a GUI page loader is
-present (see reports/diag_evidence for the field-by-field spec).
+ISA-JSON document.  The generated studies are neutral and
+profile-agnostic; a profile may ship its own richer example generator.
+Fields the exporter deliberately normalizes away (``materialType``,
+``derivesFrom``, ``performer``, ...) are restored on the exported document
+so every field read by a GUI page loader is present (see
+reports/diag_evidence for the field-by-field spec).
 
 Usage:
     python scripts/generate_dummy_studies.py [options]
@@ -28,6 +29,8 @@ Options:
     --count N               Total number of studies (default: 8)
     --seed S                RNG seed for deterministic output (default: 42)
     --investigation-id ID   Investigation id (default: output dir name)
+    --profile PATH          Profile directory to load config from
+                            (default: the core's neutral config)
 
 The output directory is deleted and regenerated on every run.
 """
@@ -44,6 +47,7 @@ from typing import Any, Dict, List, Optional, Tuple
 # Add project root to path so the real managers can be imported
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from utils.config_loader import set_profile  # noqa: E402
 from utils.isa_json_exporter import ISAJsonExporter  # noqa: E402
 from utils.material_manager import MaterialManager  # noqa: E402
 from utils.process_sequence_manager import ProcessSequenceManager  # noqa: E402
@@ -1141,9 +1145,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="Investigation id (default: the output directory name)",
     )
+    parser.add_argument(
+        "--profile",
+        type=str,
+        default=None,
+        help=("Profile directory to load config from " "(default: the core's neutral config)"),
+    )
     args = parser.parse_args(argv)
 
     try:
+        if args.profile:
+            set_profile(args.profile)
         summary = generate_dummy_studies(
             out_dir=args.out,
             count=args.count,

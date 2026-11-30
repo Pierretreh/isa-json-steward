@@ -8,7 +8,7 @@ including loading, validation, and ISA-JSON to RDF conversion.
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, cast
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
 from rdflib import Graph, Literal, Namespace, URIRef
 from rdflib.namespace import OWL, RDF, RDFS, XSD
@@ -51,7 +51,19 @@ RO = Namespace("http://purl.obolibrary.org/obo/RO_")
 class OntologyManager:
     """Manager for project ontology operations."""
 
-    def __init__(self, base_path: Optional[Path] = None, offline_mode: bool = False):
+    #: Parsed-graph cache keyed by ``(profile_id, resolved base path)``.
+    #: Partitioning by profile id keeps managers for different profiles
+    #: from ever sharing a graph; the same key lets repeated managers for
+    #: one profile reuse the parse.  Values are ``(graph, loaded_from)``
+    #: copies, so callers mutating ``self.graph`` cannot corrupt the cache.
+    _graph_cache: Dict[Tuple[str, str], Tuple[Graph, Optional[Path]]] = {}
+
+    def __init__(
+        self,
+        base_path: Optional[Path] = None,
+        offline_mode: bool = False,
+        profile_identity: Optional[Any] = None,
+    ):
         """
         Initialize the ontology manager.
 
@@ -64,13 +76,23 @@ class OntologyManager:
                 explicit ``base_path`` (kept for tests) resolves the same
                 filenames by their bare names inside that directory.
             offline_mode: If True, skip any network operations.
+            profile_identity: Optional profile identity (a
+                :class:`~utils.config_loader.ProfileIdentity` or a mapping
+                with ``id``/``name``/``namespace``).  Derived from the
+                active profile when omitted.  It partitions the graph cache
+                and is reported by :meth:`source_info`.
         """
         profile = get_profile()
+        identity = profile_identity or profile.get_profile_identity()
+        self.profile_id = self._identity_field(identity, "id") or "neutral"
+        self.profile_name = self._identity_field(identity, "name")
+        self.namespace_uri = self._identity_field(identity, "namespace") or profile.get_namespace()
+
         ontology_files = profile.get_ontology_filenames()
 
         if base_path is None:
             # Profile-aware default: the configured filenames (e.g.
-            # "ontologies/billard_onto.owl") are relative to the profile
+            # "ontologies/example_onto.owl") are relative to the profile
             # root -- resolve them there WITHOUT the .name stripping.
             self.base_path = profile.get_ontologies_root()
             profile_root = profile.get_profile_root()
@@ -86,6 +108,14 @@ class OntologyManager:
             self.shapes_file = self.base_path / Path(ontology_files["shapes"]).name
 
         self.offline_mode = offline_mode
+
+        #: File the ontology was actually loaded from (``None`` when not found).
+        self.loaded_from: Optional[Path] = None
+        #: Cache partition for this manager: profile *and* resolved directory.
+        self._graph_cache_key: Tuple[str, str] = (
+            self.profile_id,
+            str(Path(self.base_path).resolve()),
+        )
 
         self.mapping_file = self.base_path / "mappings" / "isa_to_rdf_mapping.json"
 
@@ -105,6 +135,50 @@ class OntologyManager:
         """Candidate ontology file paths consulted by :meth:`load_ontology`."""
         return [self.main_ontology_ttl, self.main_ontology]
 
+    @staticmethod
+    def _identity_field(identity: Any, field: str) -> str:
+        """Read a string field from a dataclass/mapping identity (or ``""``)."""
+        if isinstance(identity, dict):
+            value = identity.get(field, "")
+        else:
+            value = getattr(identity, field, "")
+        return value if isinstance(value, str) else ""
+
+    @staticmethod
+    def _copy_graph(graph: Graph) -> Graph:
+        """Return a shallow copy of *graph* including namespace bindings."""
+        clone = Graph()
+        for triple in graph:
+            clone.add(triple)
+        for prefix, namespace in graph.namespaces():
+            clone.bind(prefix, namespace)
+        return clone
+
+    @classmethod
+    def clear_cache(cls) -> None:
+        """Drop all cached ontology graphs (used by tests)."""
+        cls._graph_cache.clear()
+
+    def source_info(self) -> Dict[str, Any]:
+        """Return provenance for the ontology this manager resolves.
+
+        Reports the active profile id/name, namespace, the file loaded by
+        :meth:`load_ontology` (``None`` when nothing was found), a
+        ``found`` flag and the list of ``searched`` candidate paths.  The
+        neutral core profile honestly reports ``found: False`` when no
+        ontology file exists.
+        """
+        searched = [str(path) for path in self.search_paths]
+        found = self.loaded_from is not None
+        return {
+            "profile_id": self.profile_id,
+            "profile_name": self.profile_name,
+            "namespace": self.namespace_uri,
+            "ontology_file": str(self.loaded_from) if found else None,
+            "found": found,
+            "searched": searched,
+        }
+
     def _load_mapping(self) -> Dict[str, Any]:
         """Load ISA-JSON to RDF mapping configuration."""
         if self.mapping_file.exists():
@@ -116,10 +190,24 @@ class OntologyManager:
         """
         Load the complete project ontology from generated files.
 
+        Parsed graphs are cached per ``(profile_id, resolved base path)``.
+        Each manager receives its own copy, so managers for different
+        profiles never share a mutable graph while repeated managers for
+        the same profile reuse the parse.
+
         Returns:
             RDFLib Graph containing the ontology.
         """
+        cached = self._graph_cache.get(self._graph_cache_key)
+        if cached is not None:
+            cached_graph, cached_from = cached
+            self.graph = self._copy_graph(cached_graph)
+            self.loaded_from = cached_from
+            logger.debug("Ontology graph cache hit for %s", self._graph_cache_key)
+            return self.graph
+
         self.graph = Graph()
+        self.loaded_from = None
         loaded = False
 
         # Try generated ontology (Turtle preferred for readability)
@@ -131,6 +219,7 @@ class OntologyManager:
                     logger.info(
                         f"Loaded generated ontology: {gen_file} ({len(self.graph)} triples)"
                     )
+                    self.loaded_from = gen_file
                     loaded = True
                     break
                 except Exception as e:
@@ -142,6 +231,9 @@ class OntologyManager:
                 "No ontology files found (searched: %s). Ontology graph is empty.",
                 ", ".join(str(p) for p in self.search_paths),
             )
+
+        # Cache a copy so later mutations of ``self.graph`` stay local.
+        self._graph_cache[self._graph_cache_key] = (self._copy_graph(self.graph), self.loaded_from)
 
         return self.graph
 

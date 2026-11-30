@@ -475,7 +475,7 @@ class TestMaterialPreviewHtml:
         material = helper._materials_by_id["#other_buffer"]
         html_out = helper.get_material_preview_html(material)
         assert "<b>Used in Assays:</b>" in html_out
-        # The human assay name wins over the @id fragment (inv_ukf behavior).
+        # The human assay name wins over the @id fragment.
         assert "Western blot" in html_out
 
     def test_string_category_and_value(self, helper):

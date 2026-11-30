@@ -111,7 +111,7 @@ class AssaysPage(ScrollablePage):
                 else:
                     parameters[name] = str(value)
 
-        # Extract assay_id and name.  Converted datasets (e.g. inv_ukf) carry
+        # Extract assay_id and name.  Converted datasets (e.g. inv_example) carry
         # a human "name" property that is friendlier than the @id fragment --
         # prefer it; fall back to @id parsing for GUI-exported ISA-JSON.
         assay_id = isa_assay.get("@id", "")

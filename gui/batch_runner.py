@@ -108,8 +108,10 @@ class BatchWorker(QThread):
         try:
             processor = BatchProcessor(
                 investigation_id=self.cfg.investigation_id,
-                inv_inm_path=self.cfg.inv_inm_path or None,
+                reference_investigation=self.cfg.reference_investigation or None,
                 templates_root=self.cfg.templates_root or None,
+                attachment_ledger_schema=self.cfg.attachment_ledger_schema or None,
+                bind_profile=self.cfg.bind_profile,
             )
             result = processor.process_batch(
                 data_root=self.cfg.data_root,

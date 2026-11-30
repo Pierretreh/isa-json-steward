@@ -1,0 +1,74 @@
+{
+  "_metadata": {
+    "description": "Neutral factor-rule fixture: a generic treatment / concentration / excipient / time-point / process-step vocabulary mined from folder names and ELN condition text. Used by the core ELN tests in place of any real project's rules.",
+    "version": "1.0"
+  },
+  "experiment_folder": {
+    "pattern": "^([A-Z]+\\d+)",
+    "group": 1
+  },
+  "rules": [
+    {
+      "name": "neutral_condition_factors",
+      "description": "Generic treatment (CompoundA/CompoundB/vehicle), molar concentration, excipient + dose, time point and process step mined from ELN condition lines, folder and file names.",
+      "match_experiment_name": {
+        "regex": "^[A-Z]+\\d+"
+      },
+      "scan_text": true,
+      "scan_subfolders": true,
+      "min_factors_to_match": 1,
+      "factors": [
+        {
+          "name": "treatment",
+          "regex": "\\b(compound[ _-]?[A-Za-z0-9]+|vehicle)\\b",
+          "group": 1
+        },
+        {
+          "name": "concentration",
+          "regex": "(\\d+(?:[.,]\\d+)?)\\s*(uM|mM)",
+          "group": 1,
+          "unit_group": 2
+        },
+        {
+          "name": "excipient",
+          "regex": "\\b(glycerol|sucrose|polymer)\\b",
+          "group": 1
+        },
+        {
+          "name": "excipient_concentration",
+          "regex": "(\\d+(?:[.,]\\d+)?\\s*%)\\s*(?:glycerol|sucrose|polymer)",
+          "group": 1
+        },
+        {
+          "name": "time_point",
+          "regex": "(\\d+)\\s*(?:h|hour)s?\\b",
+          "group": 1,
+          "suffix": "h"
+        },
+        {
+          "name": "process_step",
+          "regex": "\\b(mixing|incubation|dilution|centrifugation)\\b",
+          "group": 1,
+          "multi_value": true,
+          "expand": false
+        }
+      ]
+    }
+  ],
+  "factor_aliases": {
+    "treatment": {
+      "CompoundA": [
+        "compound a",
+        "cmpd a"
+      ],
+      "CompoundB": [
+        "compound b",
+        "cmpd b"
+      ],
+      "vehicle": [
+        "vehicle",
+        "control"
+      ]
+    }
+  }
+}

@@ -52,15 +52,8 @@ __all__ = ["FactorRulesExtractor", "WORKFLOW_SAMPLE_ID"]
 #: and commas are kept inside tokens so values like "0,1um" survive.
 _TOKEN_RE = re.compile(r"[^0-9A-Za-z,]+")
 
-#: Donor letter in the date position of a FACS export
-#: ("L D_091225_C_cleav ...").  Reading the donor from its fixed position
-#: (after the 6-digit date, before the condition) makes it a HARD routing
-#: restriction: a C file can never be dragged onto a B sample of the same
-#: condition (E97/E100 misroutes).  The leading "L D_" prefix is ignored.
-_FILE_DONOR_RE = re.compile(r"_\d{6}_([A-H])_", re.IGNORECASE)
-
 #: A condition tail carries a concentration when it has a "X zu Y" dilution
-#: or a number glued to a uM/mM unit (e.g. "15mM Amfenac", "cleav 05 zu 4").
+#: or a number glued to a uM/mM unit (e.g. "15mM CompoundA", "cleav 05 zu 4").
 _TAIL_CONCENTRATION_RE = re.compile(
     r"\d+(?:[,.]\d+)?\s*(?:zu\s+\d+(?:[,.]\d+)?\s*(?:uM|mM|µM)?|(?:uM|mM|µM))",
     re.IGNORECASE,
@@ -93,8 +86,8 @@ WORKFLOW_SAMPLE_ID = "#workflow"
 #: Pyramidal tile / channel-split suffix: ``_c0x0-1388y0-1040`` (a channel
 #: index plus x/y pixel RANGES).  The y-range may end in a second ``-<n>``
 #: segment (``y0-1040``), which the original ``y\d+`` form failed to cover —
-#: so the tile suffix survived stripping and its ``1040`` leaked into factor
-#: extraction as a phantom concentration (glue defect: ``1040ug/ml``).
+#: so the tile suffix survived stripping and its trailing pixel number leaked
+#: into factor extraction as a phantom concentration.
 _TILE_SUFFIX_RE = re.compile(r"_c\d+x\d+-\d+y\d+(?:-\d+)?(?=_|\Z)")
 
 
@@ -118,21 +111,6 @@ def _name_variants(name: str) -> List[str]:
     return [name] if stem == name else [stem, name]
 
 
-_DATE_STAMP_RE = re.compile(r"\d{6}_\d{3}")
-
-
-def _strip_date_stamp(name: str) -> str:
-    """Strip embedded ``DDMMYY_frame`` date stamps (e.g. ``251004_001``).
-
-    German camera exports glue a 6-digit date (``251004`` = 04-10-25) and a
-    3-digit frame counter (``001``) onto the specimen label
-    (``pVV021`` + ``251004_001`` = ``pVV021251004_001``).  Without this the
-    treatment rule reads the whole glued string as one phantom protein
-    (``pVV021251004``).  Stripping the stamp restores the true label.
-    """
-    return _DATE_STAMP_RE.sub("", name or "")
-
-
 #: Trailing parenthetical marker that is a bookkeeping/export note, not a
 #: sample condition (e.g. "..._2020-07-21 (Modified)_20260410_152611.xlsx").
 #: Stripped before factor scanning so the "modifier" factor does not fire on
@@ -143,7 +121,7 @@ _PARENTHETICAL_MARKER_RE = re.compile(r"\s*\([^()]+\)\s*(?=_|\Z)")
 def _strip_parenthetical_marker(name: str) -> str:
     """Strip a trailing parenthetical export marker from *name*.
 
-    German plate-reader / analysis exports append a bookkeeping note in
+    Plate-reader / analysis exports append a bookkeeping note in
     parentheses (e.g. ``(Modified)``) that is not part of the sample
     condition.  Removing it (together with any following date stamp) keeps
     the factor rules from reading the note as a condition.  The marker is
@@ -162,10 +140,10 @@ def _normalize_factor_value(value: str) -> str:
     * A unit glued to the number (``10uM``, ``0.5 µM``) is lower-cased so
       ``10uM`` and ``10um`` collapse to the same key.
     * Leading-zero decimals (``0015`` -> ``0.0015``) are re-interpreted:
-      German lab notes write ``0,0015`` with the comma sometimes lost to a
-      space (``0 0015``), which the tokenizer turns into ``0015``; without
-      this fix the same condition spawns TWO samples (``Sample_0015mm``
-      vs ``Sample_0.0015mm``).
+      decimal-comma exports write ``0,0015`` with the comma sometimes lost
+      to a space (``0 0015``), which the tokenizer turns into ``0015``;
+      without this fix the same condition spawns TWO samples
+      (``Sample_0015mm`` vs ``Sample_0.0015mm``).
 
     The result is used both as the de-dup key and as the emitted value, so
     case-duplicate conditions no longer spawn two samples.
@@ -173,13 +151,13 @@ def _normalize_factor_value(value: str) -> str:
     value = (value or "").strip()
     value = value.replace(",", ".")
     # Micro-sign (µ/μ) is normalised to "u" so "1µm" and "1um" collapse to
-    # the same key (German exports mix the two spellings, e.g.
+    # the same key (exports mix the two spellings, e.g.
     # "cleaving 1µM zu 20µM" next to "cleav 05 zu 20uM").
     value = value.replace("µ", "u").replace("μ", "u")
     m = re.match(r"^(\d+(?:\.\d+)?)\s*([A-Za-zµμ/]+)$", value)
     if m:
         num = m.group(1)
-        # Leading-zero decimals (German "0,X" with the decimal comma lost):
+        # Leading-zero decimals ("0,X" with the decimal comma lost):
         #   "05"   -> "0.5"    (comma between "0" and "5" was stripped)
         #   "0015" -> "0.0015" (comma between "0" and "015" was stripped)
         # The single "0" is the integer part; the remaining digits are the
@@ -216,134 +194,13 @@ def _dilution_target_of(tail: str) -> str:
     return _normalize_factor_value(m.group(1)) if m else ""
 
 
-def _dual_concentrations(name: str) -> List[str]:
-    """Return every concentration in a dual ``"X und Y"`` tail.
-
-    German SA folder names join two working concentrations with ``und``
-    (E140 ``"0,04µM und 0,004µM"``) or distribute one unit across the two
-    parts (E135 ``"0,04 und 0,004µM"``).  The plain concentration rule only
-    captures the FIRST match, so the second concentration is lost and the
-    study gains a single sample instead of one per concentration.  This
-    helper recovers BOTH: it collects the unit-bearing tokens (which define
-    the unit) and, for a split part that carries a decimal but no unit,
-    inherits that unit.  Returns ``[]`` when the name has no ``und``-
-    separated dual concentration so callers fall back to the single match.
-    """
-    if " und " not in (name or ""):
-        return []
-    parts = re.split(r"\s+und\s+", name or "")
-    if len(parts) < 2:
-        return []
-    # Unit-bearing tokens (number + uM/mM/µM) — these define the unit.
-    token_re = re.compile(r"(\d+(?:[,.]\d+)?)\s*(uM|mM|µM)", re.IGNORECASE)
-    unit_tokens: List[Tuple[str, str]] = []
-    for p in parts:
-        for m in token_re.finditer(p):
-            unit_tokens.append((m.group(1), m.group(2)))
-    if not unit_tokens:
-        return []
-    unit = unit_tokens[0][1]
-    out: List[str] = []
-    for num, u in unit_tokens:
-        out.append(_normalize_factor_value(f"{num}{u.lower()}"))
-    # A split part with a decimal but no unit inherits the unit (E135
-    # "0,04 und 0,004µM" -> the "0,04" part gains µM).
-    no_unit_re = re.compile(r"(?<![\d,])(\d+[,.]\d+)(?![\d,])")
-    for p in parts:
-        if token_re.search(p):
-            continue
-        for m in no_unit_re.finditer(p):
-            out.append(_normalize_factor_value(f"{m.group(1)}{unit.lower()}"))
-    seen: Set[str] = set()
-    res: List[str] = []
-    for v in out:
-        if v not in seen:
-            seen.add(v)
-            res.append(v)
-    return res if len(res) >= 2 else []
-
-
-#: Working concentration of a folder name, sitting immediately before the
-#: first enumerated protein ("E149_HRMVEC_SA_4µM pVV019 und pVV021 ...").
-_LEADING_CONC_RE = re.compile(
-    r"(\d+(?:[,.]\d+)?)\s*(uM|mM|µM)\s*pVV\d+", re.IGNORECASE
-)
-
-#: pVV protein label (Group 11: proteins enumerated with "und").
-_PROTEIN_RE = re.compile(r"pVV\d+", re.IGNORECASE)
-
-#: "mit und ohne Eylea" co-treatment dimension (Group 11 defect 3).
-_EYLEA_COTREATMENT_RE = re.compile(r"mit\s+und\s+ohne\s+Eylea", re.IGNORECASE)
-
-#: Plain (non-SA) construct variant "pVV019 ohne MBP" (Group 11 defect 2).
-#: The no-MBP construct modifier survives in the treatment token; it is not
-#: the SA+Eylea tail pattern, so the existing modifier rule does not fire.
-_OHNE_CONSTRUCT_RE = re.compile(r"ohne\s+(MBP|PPEP1|YFP|ZZ)", re.IGNORECASE)
-
-
-def _leading_concentration(name: str) -> str:
-    """Return the working concentration of a folder name, else "".
-
-    German SA folder names carry a single working concentration that applies
-    to ALL proteins enumerated with "und" (Group 11 defect 1: "E149_HRMVEC_SA_
-    4µM pVV019 und pVV021 ...").  The concentration sits immediately before
-    the first enumerated protein (not at the start of the name — the name
-    begins with the experiment number).
-    """
-    m = _LEADING_CONC_RE.search(name or "")
-    if not m:
-        return ""
-    return _normalize_factor_value(m.group(1) + m.group(2).lower())
-
-
-def _enumerated_proteins(name: str) -> List[str]:
-    """Return the pVV proteins enumerated in a folder name (de-duplicated)."""
-    seen: Set[str] = set()
-    out: List[str] = []
-    for m in _PROTEIN_RE.finditer(name or ""):
-        p = m.group(0)
-        if p not in seen:
-            seen.add(p)
-            out.append(p)
-    return out
-
-
-def _eylea_cotreatment_modifier(name: str) -> str:
-    """Return the ±Eylea co-treatment modifier of a folder name, else "".
-
-    German SA folder names carry "mit und ohne Eylea" (Group 11 defect 3:
-    E149 "4µM pVV019 und pVV021 mit und ohne Eylea").  The source does not
-    distinguish with/without Eylea at file level, so the dimension is captured
-    as a modifier factor on the protein samples.
-    """
-    if _EYLEA_COTREATMENT_RE.search(name or ""):
-        return "mit und ohne Eylea"
-    return ""
-
-
-def _ohne_construct_modifier(name: str) -> str:
-    """Return the plain (non-SA) no-construct modifier of a folder name, else "".
-
-    Non-SA experiments (E146 "pVV019 ohne MBP 4µM", E147/E148 "pVV019 ohne
-    MBP") carry a no-MBP construct variant that survives only in the file
-    names (Group 11 defect 2).  The existing SA+Eylea modifier rule does not
-    fire for these, so the dimension is captured as a modifier factor on the
-    protein samples.  The treatment REMAINS pVV019 (never "Maltose Binding
-    Protein").
-    """
-    m = _OHNE_CONSTRUCT_RE.search(name or "")
-    if m:
-        return f"ohne {m.group(1)}"
-    return ""
-
-
 def _split_tail_concentration(
     tail: str, alias_map: Dict[str, Dict[str, List[str]]]
 ) -> Tuple[Optional[str], Optional[str]]:
     """Split a condition tail into (treatment keyword, concentration).
 
     The tail is the part of a file name AFTER the donor prefix
-    (e.g. "15mM Amfenac", "cleav 05 zu 4", "pVV021 4uM", "Control").
+    (e.g. "15mM CompoundA", "cleav 05 zu 4", "CompoundB 4uM", "Control").
     Returns ``(None, None)`` when the tail carries no concentration; the
     keyword is resolved through the active profile's treatment aliases so
     the emitted value is the canonical treatment (longest canonical wins,
@@ -358,6 +215,8 @@ def _split_tail_concentration(
         concentration = _normalize_factor_value(dm.group(1))
     else:
         cm = _TAIL_DIRECT_CONC_RE.search(tail)
+        if cm is None:  # pragma: no cover - guarded by _TAIL_CONCENTRATION_RE
+            return None, None
         concentration = _normalize_factor_value(cm.group(1) + cm.group(2))
     # Keyword = the tail with the concentration token removed.
     keyword = _TAIL_DILUTION_RE.sub("", tail) if dm else _TAIL_DIRECT_CONC_RE.sub("", tail)
@@ -381,8 +240,16 @@ def _split_tail_concentration(
 class FactorRulesExtractor:
     """Evaluate factor-extraction rules from ``factor_extraction_rules.json``.
 
-    The extractor is stateless apart from the rules and aliases it was
-    constructed with; all methods are pure and deterministic.
+    The extractor is stateless apart from the rules, aliases and rule-helper
+    hooks it resolves; all methods are pure and deterministic.
+
+    Vocabulary hooks (date-stamp stripping, dual-concentration expansion,
+    leading-concentration binding, enumerated proteins, name modifiers,
+    protein-label normalisation and the donor gate) come from the active
+    profile's :class:`~utils.batch.plugin_api.RuleHelpers`.  When no profile
+    is attached the core falls back to
+    :class:`~utils.batch.rule_defaults.NeutralRuleHelpers`, whose hooks are
+    all no-ops, so the generic mechanics still run.
 
     Args:
         rules: Parsed ``factor_extraction_rules.json`` content (dict with
@@ -390,12 +257,15 @@ class FactorRulesExtractor:
         aliases: Optional explicit factor-alias mapping
             (``{factor: {canonical: [aliases]}}``).  When omitted, the
             ``factor_aliases`` section of *rules* is used.
+        helpers: Optional explicit ``RuleHelpers`` object.  When omitted the
+            active profile's helpers are resolved lazily on first use.
     """
 
     def __init__(
         self,
         rules: Optional[Dict[str, Any]] = None,
         aliases: Optional[Dict[str, Dict[str, List[str]]]] = None,
+        helpers: Optional[Any] = None,
     ) -> None:
         self._rules_data = rules or {}
         self._aliases: Dict[str, Dict[str, List[str]]] = (
@@ -403,6 +273,41 @@ class FactorRulesExtractor:
             if aliases is not None
             else dict(self._rules_data.get("factor_aliases") or {})
         )
+        self._helpers_override = helpers
+        self._active_helpers: Optional[Any] = None
+
+    # ── Profile rule helpers ─────────────────────────────────────────────
+
+    def _helpers(self) -> Any:
+        """Return the active profile's rule helpers (neutral fallback).
+
+        Resolution is lazy and cached: the active profile may be activated
+        after the extractor is constructed (the batch CLI calls
+        ``set_profile`` before building the pipeline).  A missing or broken
+        profile degrades to the neutral no-op implementation.
+        """
+        if self._helpers_override is not None:
+            return self._helpers_override
+        if self._active_helpers is None:
+            try:
+                from utils.config_loader import get_profile
+
+                self._active_helpers = get_profile().get_rule_helpers()
+            except Exception:  # pragma: no cover - defensive
+                from utils.batch.rule_defaults import NeutralRuleHelpers
+
+                self._active_helpers = NeutralRuleHelpers()
+        return self._active_helpers
+
+    def _helper_call(self, method: str, *args: Any, default: Any) -> Any:
+        """Call a rule-helper hook defensively, returning *default* on failure."""
+        hook = getattr(self._helpers(), method, None)
+        if not callable(hook):
+            return default
+        try:
+            return hook(*args)
+        except Exception:  # pragma: no cover - defensive
+            return default
 
     # ── Accessors ────────────────────────────────────────────────────────
 
@@ -423,9 +328,9 @@ class FactorRulesExtractor:
 
         Besides the substring lists (``contains_all`` / ``contains_any`` /
         ``contains_all_not``), a gate may carry a ``regex`` applied to the
-        raw experiment name.  The INM profile uses ``^(INM\\d+)_`` so the
-        LLPS rules can never fire on an inv_ukf/GLUE folder name regardless
-        of the words it happens to contain (``purified``, ``frap``, ...).
+        raw experiment name.  A profile can use it to scope a rule family to
+        one naming convention, so its rules never fire on a folder name that
+        merely happens to contain one of the rule's keywords.
         """
         gate = rule.get("match_experiment_name")
         if not gate:
@@ -490,8 +395,8 @@ class FactorRulesExtractor:
             # carry no condition of their own; deriving a sample from them
             # spawns garbage (``Sample__A___A_genommen``).  The file is still
             # routed to an existing sample by :meth:`map_file_to_sample`.
-            # (Fix 8: the actual word in the Freiburg exports is "genommen",
-            # not "gegeben" — check both.)
+            # (The actual export word is "genommen", not "gegeben" — check
+            # both.)
             #
             # Instrument-gain exports ("..._60% Gain.xlsx", Fix 2): the "X%
             # Gain" number is a plate-reader GAIN setting, NOT a dilution of
@@ -500,8 +405,11 @@ class FactorRulesExtractor:
             # dilution series (68/75/80/87%).  The file is still routed to an
             # existing sample by :meth:`map_file_to_sample`.
             low = (fn or "").lower()
-            if fn and "gegeben" not in low and "genommen" not in low and not re.search(
-                r"(?<![a-z])gain(?![a-z])", low
+            if (
+                fn
+                and "gegeben" not in low
+                and "genommen" not in low
+                and not re.search(r"(?<![a-z])gain(?![a-z])", low)
             ):
                 # Strip a trailing parenthetical export marker such as
                 # "(Modified)" (Fix 4) so the "modifier" factor does not read
@@ -530,6 +438,9 @@ class FactorRulesExtractor:
         per_name: Dict[str, List[Tuple[str, str]]] = {}
         matched_names: Set[str] = set()
         targets_by_name: Dict[str, str] = {}
+        # Profile-supplied name-cleaning regexes (neutral: none).  Applied to
+        # every scanned variant before the factor regex runs.
+        strip_patterns: List[str] = self._helper_call("strip_patterns", default=[]) or []
 
         for fdef in factor_defs:
             fname = fdef.get("name")
@@ -544,9 +455,10 @@ class FactorRulesExtractor:
             default = fdef.get("default_if_absent")
             # Mass-concentration token ("40mg pro mL" / "40mg per mL"): when a
             # name carries this, the generic uM/mM rule must not also fire on
-            # the same name, or a section-thickness token like "Eylea_4um_B"
-            # (4 um = micrometres) spawns a phantom 4 um sample alongside the
-            # intended 40 um (from "40mg pro mL") (Fix 12).
+            # the same name, or a section-thickness token like
+            # "CompoundA_4um_B" (4 um = micrometres) spawns a phantom 4 um
+            # sample alongside the intended 40 um (from "40mg pro mL")
+            # (Fix 12).
             mass_conc_re = re.compile(r"\d+(?:[,.]\d+)?\s*mg\s*(?:pro|per)\s*mL", re.IGNORECASE)
             multi_value = bool(fdef.get("multi_value"))
             for name in names:
@@ -560,11 +472,16 @@ class FactorRulesExtractor:
                 # "5% PEG and 1% Hypromellose").  A `finditer` sweep keeps all
                 # of them instead of silently keeping only the first match
                 # (last-value-wins defect S1).  Default rules keep the historic
-                # single `search()` per scanned name so inv_ukf stays
+                # single `search()` per scanned name so existing datasets stay
                 # byte-stable.
                 matches: List[re.Match] = []
                 for v in variants:
-                    scanned = _strip_date_stamp(v)
+                    scanned = v
+                    for strip_pattern in strip_patterns:
+                        try:
+                            scanned = re.sub(str(strip_pattern), "", scanned)
+                        except re.error:
+                            continue
                     if multi_value:
                         matches.extend(compiled.finditer(scanned))
                     else:
@@ -604,7 +521,8 @@ class FactorRulesExtractor:
 
                     # split_concentration: the captured value is a condition TAIL
                     # (the part of the name after the donor prefix, e.g.
-                    # "15mM Amfenac", "cleav 05 zu 4", "pVV021 4uM", "Control").
+                    # "15mM CompoundA", "cleav 05 zu 4", "CompoundB 4uM",
+                    # "Control").
                     # Split it into the treatment keyword (resolved to the
                     # canonical treatment via the profile aliases) and the
                     # working concentration (the number BEFORE "zu" for a
@@ -697,15 +615,13 @@ class FactorRulesExtractor:
                         norm = re.sub(r"\s+", " ", norm).strip()
                         mapped = value_map.get(norm)
                     value = mapped if mapped else value
-                    # Protein-label normalisation (S2/S4): the ELN text mixes
-                    # "pVV 018", "pVV19" and "pVV019"; normalise the shorthand
-                    # to the canonical zero-padded label so the same construct
-                    # never spawns two treatment values.  Opt-in per factor def
-                    # so no other rule's values are rewritten.
-                    if fdef.get("normalize") == "protein":
-                        pm = re.match(r"^pvv[ \t]*0*(\d+)$", value, re.IGNORECASE)
-                        if pm:
-                            value = f"pVV{int(pm.group(1)):03d}"
+                    # Profile-supplied spot normalisation (neutral: identity).
+                    # Called after the value_map lookup and before the
+                    # suffix/unit handling, so a profile can canonicalise one
+                    # factor's spelling without rewriting the others.
+                    normalized = self._helper_call("normalize_value", fdef, value, default=value)
+                    if isinstance(normalized, str):
+                        value = normalized
                     suffix = fdef.get("suffix")
                     if suffix:
                         value = f"{value}{suffix}"
@@ -765,10 +681,8 @@ class FactorRulesExtractor:
 
             targets_by_name: Dict[str, str] = {}
             if rule.get("factors"):
-                factor_values, per_name, matched, targets_by_name = (
-                    self._extract_factor_values(
-                        rule, exp_name, file_names, subfolder_names, text=text
-                    )
+                factor_values, per_name, matched, targets_by_name = self._extract_factor_values(
+                    rule, exp_name, file_names, subfolder_names, text=text
                 )
             elif rule.get("pattern"):
                 factor_values, per_name, matched = self._extract_legacy_rule(
@@ -790,9 +704,7 @@ class FactorRulesExtractor:
             # -> target 20 -> cleaved_1).  Runs BEFORE combo construction so
             # the added treatment pair flows into the per-name combos.
             if rule.get("attribute_dilution_protein") and targets_by_name:
-                self._attribute_dilution_protein(
-                    per_name, targets_by_name, factor_values
-                )
+                self._attribute_dilution_protein(per_name, targets_by_name, factor_values)
 
             combos: List[Dict[str, str]] = []
             seen = set()
@@ -836,8 +748,8 @@ class FactorRulesExtractor:
                     # several values for one dimension (3 excipients, 4
                     # dilutions, ...).  Emit one combination per distinct value
                     # tuple instead of the historic last-value-wins collapse
-                    # (defect S1: 112858 modifier/excipient/dilution, 81930/
-                    # 82064/113338 PPEP1).
+                    # (defect S1: a name carrying several modifiers,
+                    # excipients or dilution values).
                     base: Dict[str, str] = {}
                     multi_order: List[str] = []
                     multi_values: Dict[str, List[str]] = {}
@@ -851,9 +763,9 @@ class FactorRulesExtractor:
                         else:
                             # Last match wins, matching the historic
                             # ``dict(pairs)`` semantics so factor-definition
-                            # ordering still expresses precedence (the
-                            # after-PPEP1 rule overrides the number-before
-                            # rule, e.g. "pVV018 60 uM PPEP1 54 uM").
+                            # ordering still expresses precedence (a later
+                            # rule for the same factor overrides an earlier
+                            # one, e.g. "CompoundA 60 uM CompoundB 54 uM").
                             base[fname] = val
                     if not multi_order:
                         combo = dict(base)
@@ -863,9 +775,7 @@ class FactorRulesExtractor:
                         seen.add(key)
                         combos.append(combo)
                         continue
-                    for values in itertools.product(
-                        *[multi_values[n] for n in multi_order]
-                    ):
+                    for values in itertools.product(*[multi_values[n] for n in multi_order]):
                         combo = dict(base)
                         combo.update(zip(multi_order, values))
                         key = tuple(sorted(combo.items()))
@@ -880,11 +790,7 @@ class FactorRulesExtractor:
             # factor values, so it no longer spawns a treatment-less phantom
             # sample (``Sample_10uM``).  A combo with no overlapping complete
             # counterpart is kept as-is.
-            required = {
-                f.get("name")
-                for f in (rule.get("factors") or [])
-                if f.get("required")
-            }
+            required = {f.get("name") for f in (rule.get("factors") or []) if f.get("required")}
             if required:
                 complete = [c for c in combos if required.issubset(c.keys())]
                 for combo in combos:
@@ -904,21 +810,21 @@ class FactorRulesExtractor:
                     complete.append(combo)
                 combos = complete
 
-            # Dual-concentration cross-product (Group 10 defect 2): when the
-            # experiment name joins two working concentrations with "und"
-            # (E140 "0,04µM und 0,004µM" / E135 "0,04 und 0,004µM"), emit one
-            # combination per concentration instead of only the first match.
-            dual = _dual_concentrations(exp_name)
+            # Dual-value cross-product: when the active profile's helpers
+            # report more than one value for an axis from the experiment name
+            # (e.g. two working concentrations joined by a conjunction), emit
+            # one combination per value instead of only the first match.
+            dual = self._helper_call("expand_dual", exp_name, "concentration", default=[]) or []
             if dual:
                 factor_values.setdefault("concentration", set()).update(dual)
                 expanded: List[Dict[str, str]] = []
-                seen2: Set[Tuple[str, str]] = set()
+                seen2: Set[Tuple[Tuple[str, str], ...]] = set()
                 for combo in combos:
                     base = {k: v for k, v in combo.items() if k != "concentration"}
                     for conc in dual:
                         new_combo = dict(base)
                         new_combo["concentration"] = conc
-                        key = tuple(sorted(new_combo.items()))
+                        key = tuple(sorted((str(k), str(v)) for k, v in new_combo.items()))
                         if key in seen2:
                             continue
                         seen2.add(key)
@@ -926,24 +832,17 @@ class FactorRulesExtractor:
                 if expanded:
                     combos = expanded
 
-            # Leading-concentration binding to all enumerated proteins
-            # (Group 11 defect 1) + ±Eylea co-treatment dimension
-            # (Group 11 defect 3) + plain no-construct modifier
-            # (Group 11 defect 2): the experiment name carries a working
-            # concentration that applies to ALL proteins enumerated with
-            # "und" (E149 "4µM pVV019 und pVV021 ..."), may carry a
-            # "mit und ohne Eylea" co-treatment dimension (E149-E154) and may
-            # carry a plain "pVV019 ohne MBP" no-construct variant (E146-
-            # E148).  Ensure every enumerated-protein combo carries the
-            # working concentration (the second protein's file name often
-            # omits it) and capture the Eylea / no-construct dimensions as a
-            # modifier factor on the protein samples.  The treatment REMAINS
-            # the protein label (never "Maltose Binding Protein").
-            lead_conc = _leading_concentration(exp_name)
-            proteins = _enumerated_proteins(exp_name)
-            eylea_mod = _eylea_cotreatment_modifier(exp_name)
-            ohne_mod = _ohne_construct_modifier(exp_name)
-            if (lead_conc or eylea_mod or ohne_mod) and proteins:
+            # Leading-concentration binding + name-derived modifiers: a
+            # profile may declare the protein/construct labels enumerated in
+            # the experiment name, a single working concentration that
+            # applies to all of them, and extra (factor, value) modifiers.
+            # The engine binds the concentration to enumerated-label combos
+            # that lack one (the non-first label's file name often omits it)
+            # and applies the modifiers only to those combos.
+            lead_conc = self._helper_call("leading_concentration", exp_name, default="") or ""
+            proteins = self._helper_call("enumerated_proteins", exp_name, default=[]) or []
+            modifiers = self._helper_call("name_modifiers", exp_name, default=[]) or []
+            if (lead_conc or modifiers) and proteins:
                 for combo in combos:
                     tv = combo.get("treatment", "")
                     if tv not in proteins:
@@ -951,10 +850,9 @@ class FactorRulesExtractor:
                     if lead_conc and not combo.get("concentration"):
                         combo["concentration"] = lead_conc
                         factor_values.setdefault("concentration", set()).add(lead_conc)
-                    mod = eylea_mod or ohne_mod
-                    if mod:
-                        combo["modifier"] = mod
-                        factor_values.setdefault("modifier", set()).add(mod)
+                    for factor, value in modifiers:
+                        combo[factor] = value
+                        factor_values.setdefault(factor, set()).add(value)
 
             return factor_values, combos
 
@@ -1106,27 +1004,24 @@ class FactorRulesExtractor:
 
         # Auxiliary analysis files (Group 10 defect 3): ``.wsp`` workspaces
         # and top-level ``.lif`` / ``.lifext`` exports carry a treatment
-        # keyword (e.g. "Auswertung pVV024 ...",
-        # "TUNEL001_pVV019 ohne MBP.lif", "TUNEL001_pVV019 ohne MBP.lifext")
-        # but no condition of their own.  If they scored like normal files
-        # they would drag a treatment-only phantom sample into existence
-        # (Sample_pVV024 / Sample_pVV019).  Route them straight to the
-        # workflow bucket so the phantom combination is orphan-dropped.
+        # keyword (e.g. "Analysis CompoundA ...",
+        # "PROJECT001_CompoundB ohne TAG.lif") but no condition of their own.
+        # If they scored like normal files they would drag a treatment-only
+        # phantom sample into existence.  Route them straight to the workflow
+        # bucket so the phantom combination is orphan-dropped.
         # Donor-less ``.fcs`` files (e.g. "Compensation Controls_... Control",
         # a "Ctrl"-aliased control export) are scored normally below so alias
         # expansion can bind them to the real sample (tests
         # TestAliases::test_alias_expansion_in_mapper and
-        # TestMapper::test_unmatched_returns_none); the E137/E143 phantoms
-        # came from the ``.wsp`` / uncleaved reference images, not the ``.fcs``.
+        # TestMapper::test_unmatched_returns_none); the phantoms came from the
+        # ``.wsp`` / uncleaved reference images, not the ``.fcs``.
         aux_suffix = Path(filename or "").suffix.lower()
         if aux_suffix in (".wsp", ".lif", ".lifext"):
             return WORKFLOW_SAMPLE_ID
-        # Western-blot reference images of the (un)cleaved protein
-        # ("pVV019 ohne MBP_ uncleaved_deutsch.tif") carry a treatment keyword
-        # but no condition of their own; if they scored like normal files they
-        # would keep a treatment-only phantom sample alive (E143
-        # Sample_pVV019).  Route them to the workflow bucket (Group 10
-        # defect 3).
+        # Reference images of the (un)cleaved protein carry a treatment
+        # keyword but no condition of their own; if they scored like normal
+        # files they would keep a treatment-only phantom sample alive.  Route
+        # them to the workflow bucket (Group 10 defect 3).
         if "uncleaved" in Path(filename).stem.lower():
             return WORKFLOW_SAMPLE_ID
 
@@ -1150,15 +1045,15 @@ class FactorRulesExtractor:
 
         alias_map = self._aliases if aliases is None else (aliases or {})
         stem = Path(filename).stem
-        # Normalise German decimal commas in the tokens BEFORE matching
-        # (Fix 10): "Amfenac 0,015uM.ndpi" must bind to the 0.015um sample,
-        # not the 15um one.  The tokenizer keeps commas inside tokens
-        # ("0,015um"), which would otherwise never equal the normalised
-        # sample value ("0.015um").
+        # Normalise decimal commas in the tokens BEFORE matching (Fix 10):
+        # "CompoundA 0,015uM.ndpi" must bind to the 0.015um sample, not the
+        # 15um one.  The tokenizer keeps commas inside tokens ("0,015um"),
+        # which would otherwise never equal the normalised sample value
+        # ("0.015um").
         #
         # Tokenise the FULL subfolder-relative path (not just the stem) so a
         # file's parent folder contributes its condition: flat camera images
-        # live in a condition-named subfolder ("Eylea_B/Image_20250918_1.jpg")
+        # live in a condition-named subfolder ("CompoundA_B/Image_1.jpg")
         # whose bare file name carries no treatment of its own (Fix 6).
         # Guard the empty-string case: Path("") is "." and with_suffix("") raises.
         if filename:
@@ -1175,9 +1070,8 @@ class FactorRulesExtractor:
         # Treatment-aware routing: when the file names a recognised treatment,
         # only samples carrying that treatment are eligible.  This stops a file
         # whose treatment was previously unrecognised from being dragged onto a
-        # same-concentration sample of a different treatment (e.g. a pVV011
-        # file landing on the MBP 10uM sample).  When the file names no
-        # treatment, the original nearest-sample scoring is kept.
+        # same-concentration sample of a different treatment.  When the file
+        # names no treatment, the original nearest-sample scoring is kept.
         candidates = samples
         recognised_no_sample = False
         mentioned = self._mentioned_treatments(tokens, samples, alias_map)
@@ -1193,48 +1087,45 @@ class FactorRulesExtractor:
             candidates = []
             recognised_no_sample = True
 
-        # Hard donor restriction: when the file names a donor in its date
-        # position ("L D_091225_C_...") and the samples carry a donor factor,
-        # only same-donor samples stay eligible.  This is stricter than token
-        # scoring (where the "L D_" prefix pollutes the tokens with a stray
-        # "d") and stops a C file being dragged onto a B sample of the same
-        # condition (E97/E100).
-        file_donor = _FILE_DONOR_RE.search(filename)
-        if file_donor:
-            donor_letter = file_donor.group(1).upper()
+        # Hard routing restriction: when the profile's helpers parse a routing
+        # key (e.g. a donor letter from a fixed position in the file name) and
+        # the samples carry that factor, only same-key samples stay eligible.
+        # This is stricter than token scoring, where an ignored prefix can
+        # pollute the tokens with a stray letter, and stops a file being
+        # dragged onto another donor's sample of the same condition.
+        donor_letter = self._helper_call("donor_gate", filename, default=None)
+        if donor_letter:
             if any(self._donor_value_of(s) for s in samples):
                 same = [s for s in candidates if self._donor_value_of(s) == donor_letter]
                 if same:
                     candidates = same
 
         # Mass-concentration bonus (Fix 12): a file whose condition names a
-        # mass concentration ("Eylea 40mg pro mL") means the numeric part is a
-        # MICROMOLAR working concentration (40 mg/mL of Eylea ≈ 40 um), even
+        # mass concentration ("CompoundA 40mg pro mL") means the numeric part
+        # is a MICROMOLAR working concentration (40 mg/mL ≈ 40 um), even
         # though the mass rule itself emits "40" with a millimolar unit.  The
         # generic uM/mM rule is suppressed for these names (to avoid the
-        # "_4um_" section-thickness phantom), so without this bonus the file
-        # would be dragged onto the 4um sample by the glued "4um" token.
+        # section-thickness phantom), so without this bonus the file would be
+        # dragged onto the 4um sample by the glued "4um" token.
         mass_match = re.search(
             r"(\d+(?:[,.]\d+)?)\s*mg\s*(?:pro|per)\s*mL", filename or "", re.IGNORECASE
         )
         mass_number = mass_match.group(1).replace(",", ".") if mass_match else ""
 
-        # Condition-folder preference (Issue 3: E112 TUNEL prefix-protein
-        # misrouting).  When a file lives in a condition-named folder
-        # ("C_pVV022 4uM/TUNEL_pVV048 und pVV022_C_pVV022 4uM_z00.tif"), the
-        # folder's treatment (pvv022) is the real condition, while the
-        # file-stem treatment (pvv048) is only the TUNEL header protein.
-        # Both are "mentioned", so plain scoring ties and the tie resolves to
-        # the first sample (pVV048_4um), misrouting every pVV022 file.  Bonus
-        # a sample whose treatment is named by the file's PARENT folder (not
-        # just the stem), so the condition-folder treatment wins the tie.
+        # Condition-folder preference (Issue 3: prefix-label misrouting).
+        # When a file lives in a condition-named folder
+        # ("C_CompoundB 4uM/PROJECT_CompoundC und CompoundB_x.tif"), the
+        # folder's treatment is the real condition, while the file-stem
+        # treatment is only the section header.  Both are "mentioned", so
+        # plain scoring ties and the tie resolves to the first sample,
+        # misrouting every folder-condition file.  Bonus a sample whose
+        # treatment is named by the file's PARENT folder (not just the stem),
+        # so the condition-folder treatment wins the tie.
         folder_tokens: List[str] = []
         parts = Path(filename).parts
         if len(parts) > 1:
             folder_path = "/".join(parts[:-1])
-            folder_tokens = [
-                _normalize_factor_value(t) for t in _tokenize(folder_path)
-            ]
+            folder_tokens = [_normalize_factor_value(t) for t in _tokenize(folder_path)]
 
         best_id: Optional[str] = None
         best_score = 0
@@ -1397,18 +1288,18 @@ class FactorRulesExtractor:
                         # Reverse containment: word is a piece of the value
                         score += max(1, len(word) // 8)
                         break
-                    # Glued treatment+dose token (GLUE full-run defect):
-                    # "PP10" tokenises as one token, so neither the treatment
-                    # value ("PP") nor the concentration ("10") matched it and
-                    # the file fell onto the first same-timepoint sample.  A
-                    # treatment keyword glued to a digit run scores the
-                    # treatment; the concentration suffix then scores the dose.
+                    # Glued treatment+dose token ("PP10" tokenises as one
+                    # token), so neither the treatment value ("PP") nor the
+                    # concentration ("10") matched it and the file fell onto
+                    # the first same-timepoint sample.  A treatment keyword
+                    # glued to a digit run scores the treatment; the
+                    # concentration suffix then scores the dose.
                     if (
                         factor_name == "treatment"
                         and len(words) == 1
                         and len(v) >= 2
                         and word.startswith(v)
-                        and word[len(v):].isdigit()
+                        and word[len(v) :].isdigit()
                     ):
                         score += len(v)
                         break
@@ -1417,18 +1308,14 @@ class FactorRulesExtractor:
                         and v.isdigit()
                         and word.endswith(v)
                         and word[: len(word) - len(v)]
-                        and self._is_treatment_keyword(
-                            word[: len(word) - len(v)], alias_map
-                        )
+                        and self._is_treatment_keyword(word[: len(word) - len(v)], alias_map)
                     ):
                         score += len(v)
                         break
         return score
 
     @staticmethod
-    def _is_treatment_keyword(
-        word: str, alias_map: Dict[str, Dict[str, List[str]]]
-    ) -> bool:
+    def _is_treatment_keyword(word: str, alias_map: Dict[str, Dict[str, List[str]]]) -> bool:
         """Whether *word* is a treatment keyword (canonical or alias)."""
         canon_map = (alias_map or {}).get("treatment", {})
         for canonical, alias_list in canon_map.items():
@@ -1445,7 +1332,7 @@ class FactorRulesExtractor:
             cat = (fv.get("category") or {}).get("@id", "")
             factor_name = cat.rsplit("/", 1)[-1] if cat else ""
             if factor_name == "treatment":
-                return (fv.get("value") or {}).get("annotationValue", "")
+                return str((fv.get("value") or {}).get("annotationValue", ""))
         return ""
 
     @staticmethod
@@ -1455,7 +1342,7 @@ class FactorRulesExtractor:
             cat = (fv.get("category") or {}).get("@id", "")
             factor_name = cat.rsplit("/", 1)[-1] if cat else ""
             if factor_name == "donor":
-                return (fv.get("value") or {}).get("annotationValue", "")
+                return str((fv.get("value") or {}).get("annotationValue", ""))
         return ""
 
     def _treatment_in_tokens(
@@ -1538,7 +1425,7 @@ class FactorRulesExtractor:
                         len(words) == 1
                         and len(v) >= 2
                         and word.startswith(v)
-                        and word[len(v):].isdigit()
+                        and word[len(v) :].isdigit()
                     ):
                         mentioned.add(tv)
                         break

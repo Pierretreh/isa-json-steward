@@ -7,6 +7,7 @@ from pathlib import Path
 from PyQt6.QtWidgets import QGridLayout, QLabel, QWidget
 
 from ..agent_tools.ids import set_test_id
+from ..profile_display import profile_summary
 from ..widgets.common import (
     ActionButton,
     CardWidget,
@@ -125,6 +126,15 @@ class DashboardPage(ScrollablePage):
         # has a layout"), so these labels never rendered.
         context_layout = context_card.layout()
 
+        self.profile_label = QLabel("Profile: unknown")
+        set_test_id(
+            self.profile_label,
+            "page.dashboard.profileValue",
+            accessible_name="Active profile",
+        )
+        self.profile_label.setStyleSheet("padding: 4px;")
+        context_layout.addWidget(self.profile_label)
+
         self.investigation_label = QLabel("No investigation selected")
         set_ui_role(self.investigation_label, "muted")
         self.investigation_label.setStyleSheet("padding: 4px;")
@@ -207,6 +217,15 @@ class DashboardPage(ScrollablePage):
 
         self.assays_card.value_label.setText(str(total_assays))
         self.images_card.value_label.setText(str(total_images))
+
+        # Active profile (read-only provenance from the profile identity)
+        from utils.config_loader import get_profile
+
+        identity = get_profile().get_profile_identity()
+        self.profile_label.setText(f"Profile: {profile_summary(identity)}")
+        self.profile_label.setToolTip(
+            f"Root: {identity.root}\nSource: {identity.source}\nNamespace: {identity.namespace}"
+        )
 
         # Update context
         inv_id = self.main_window.current_investigation

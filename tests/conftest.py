@@ -6,7 +6,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 import pytest
 
@@ -26,26 +26,39 @@ if _qpa_platform != _qpa_platform.strip():
     os.environ["QT_QPA_PLATFORM"] = _qpa_platform.strip()
 
 
-def _discover_profile_dir() -> Optional[Path]:
-    """Discover the profile directory for testing.
+# ----------------------------------------------------------------------
+# Committed neutral ELN profile + archive fixtures
+# ----------------------------------------------------------------------
+#
+# Core tests are hermetic: they use the committed neutral fixture profile
+# (generic treatment/concentration/excipient/time vocabulary, neutral
+# plugin modules and neutral schema ids) and never an external profile
+# directory.  The fixtures live under ``tests/batch_processing/fixtures``.
 
-    Priority:
-    1. ISA_STEWARD_PROFILE environment variable
-    2. Any *-profile/ directory in the project root
-    3. None (profile-dependent tests will skip)
-    """
-    # 1. Environment variable
-    env = os.environ.get("ISA_STEWARD_PROFILE")
-    if env and Path(env).is_dir():
-        return Path(env)
+_NEUTRAL_PROFILE_DIR = (
+    Path(__file__).parent / "batch_processing" / "fixtures" / "neutral_eln_profile"
+)
+_NEUTRAL_ARCHIVE_DIR = (
+    Path(__file__).parent / "batch_processing" / "fixtures" / "neutral_eln_archive"
+)
+_SYNTHETIC_PROFILE_DIR = (
+    Path(__file__).parent / "batch_processing" / "fixtures" / "synthetic_profile"
+)
 
-    # 2. Auto-discover *-profile/ directories
-    project_root = Path(__file__).parent.parent
-    profile_dirs = sorted(project_root.glob("*-profile"))
-    if profile_dirs:
-        return profile_dirs[0]
 
-    return None
+@pytest.fixture
+def neutral_profile():
+    """Activate the committed neutral ELN profile for the test."""
+    from utils.config_loader import set_profile
+
+    set_profile(str(_NEUTRAL_PROFILE_DIR))
+    return _NEUTRAL_PROFILE_DIR
+
+
+@pytest.fixture
+def neutral_archive() -> Path:
+    """Path to the committed synthetic neutral ELN archive."""
+    return _NEUTRAL_ARCHIVE_DIR
 
 
 # ----------------------------------------------------------------------
@@ -382,88 +395,30 @@ def format_converter():
 
 @pytest.fixture
 def isa_json_generator():
-    """ISA-JSON generator fixture with template access.
+    """ISA-JSON generator fixture backed by committed test templates.
 
-    Resolution order: active profile templates → local ``templates/`` →
-    the **committed synthetic test profile** (which always exists in any
-    checkout, so template-dependent tests run hermetically in CI without
-    an external profile directory).
+    Uses the committed synthetic test profile's templates (which always
+    exist in a checkout) so template-dependent tests run hermetically
+    without an external profile directory.  The active profile is left
+    untouched: tests that need one request ``synthetic_profile`` or
+    ``neutral_profile`` explicitly.
     """
     from utils.batch.isa_json_generator import ISAJsonGenerator
 
-    templates_root = None
-
-    # Try profile directory first
-    profile_dir = _discover_profile_dir()
-    if profile_dir:
-        candidate = profile_dir / "templates" / "assay_templates"
-        if candidate.is_dir():
-            templates_root = str(candidate)
-
-    # Fall back to local templates/
-    if templates_root is None:
-        local = Path(__file__).parent.parent / "templates" / "assay_templates"
-        if local.is_dir():
-            templates_root = str(local)
-
-    # Fall back to the committed synthetic test profile (always present)
-    if templates_root is None:
-        synthetic = (
-            (Path(__file__).parent / "batch_processing" / "fixtures" / "synthetic_profile")
-            / "templates"
-            / "assay_templates"
-        )
-        if synthetic.is_dir():
-            templates_root = str(synthetic)
-
-    if templates_root is None:
-        pytest.skip(
-            "No templates directory found (no profile, local templates, or synthetic profile)"
-        )
-
-    return ISAJsonGenerator(templates_root=templates_root)
+    templates_root = _SYNTHETIC_PROFILE_DIR / "templates" / "assay_templates"
+    return ISAJsonGenerator(templates_root=str(templates_root))
 
 
 @pytest.fixture
 def templates_dir():
-    """Return the path to templates directory, checking profile first.
-
-    Falls back to the committed synthetic test profile so the test is
-    hermetic (no external profile directory required in CI).
-    """
-    profile_dir = _discover_profile_dir()
-
-    # Check profile templates/ first
-    if profile_dir:
-        profile = profile_dir / "templates"
-        if profile.is_dir():
-            return str(profile)
-
-    # Check local templates/
-    local = Path(__file__).parent.parent / "templates"
-    if local.is_dir():
-        return str(local)
-
-    # Fall back to the committed synthetic test profile (always present)
-    synthetic = (
-        Path(__file__).parent / "batch_processing" / "fixtures" / "synthetic_profile"
-    ) / "templates"
-    if synthetic.is_dir():
-        return str(synthetic)
-
-    pytest.skip("No templates directory found (no profile, local templates, or synthetic profile)")
+    """Return the neutral fixture profile's templates directory."""
+    return str(_NEUTRAL_PROFILE_DIR / "templates")
 
 
 @pytest.fixture
 def profile_scripts_dir():
-    """Path to scripts directory in the profile, if available."""
-    profile_dir = _discover_profile_dir()
-    if profile_dir is None:
-        return None
-    scripts_dir = profile_dir / "scripts"
-    if scripts_dir.is_dir():
-        return scripts_dir
-    return None
+    """Return the neutral fixture profile's scripts directory."""
+    return _NEUTRAL_PROFILE_DIR / "scripts"
 
 
 @pytest.fixture

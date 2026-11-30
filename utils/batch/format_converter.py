@@ -1104,9 +1104,7 @@ class FormatConverter:
 
                 try:
                     if suffix == ".czi":
-                        converted_files = self.convert_czi_to_tiff(
-                            str(item), str(converted_dir)
-                        )
+                        converted_files = self.convert_czi_to_tiff(str(item), str(converted_dir))
                         for cf in converted_files:
                             results.append(
                                 ConversionResult(
@@ -1115,8 +1113,7 @@ class FormatConverter:
                                     success=True,
                                     conversion_type="czi_to_tiff",
                                     metadata_file=str(
-                                        converted_dir
-                                        / (Path(cf).stem + "_metadata.json")
+                                        converted_dir / (Path(cf).stem + "_metadata.json")
                                     ),
                                 )
                             )
@@ -1184,9 +1181,7 @@ class FormatConverter:
                             )
 
                     elif suffix == ".wsp":
-                        json_path = self.convert_flowjo_to_json(
-                            str(item), str(converted_dir)
-                        )
+                        json_path = self.convert_flowjo_to_json(str(item), str(converted_dir))
                         if json_path:
                             results.append(
                                 ConversionResult(
@@ -1195,16 +1190,13 @@ class FormatConverter:
                                     success=True,
                                     conversion_type="wsp_to_json",
                                     metadata_file=str(
-                                        converted_dir
-                                        / (Path(json_path).stem + "_metadata.json")
+                                        converted_dir / (Path(json_path).stem + "_metadata.json")
                                     ),
                                 )
                             )
 
                     elif suffix == ".xml":
-                        json_path = self.convert_xml_to_json(
-                            str(item), str(converted_dir)
-                        )
+                        json_path = self.convert_xml_to_json(str(item), str(converted_dir))
                         if json_path:
                             results.append(
                                 ConversionResult(
@@ -1213,17 +1205,14 @@ class FormatConverter:
                                     success=True,
                                     conversion_type="xml_to_json",
                                     metadata_file=str(
-                                        converted_dir
-                                        / (Path(json_path).stem + "_metadata.json")
+                                        converted_dir / (Path(json_path).stem + "_metadata.json")
                                     ),
                                 )
                             )
 
                     # --- Leica LAS X metadata files (XML-based) → JSON ---
                     elif suffix in [".xlif", ".lof", ".xlef", ".lifext", ".xsl"]:
-                        json_path = self.convert_xml_to_json(
-                            str(item), str(converted_dir)
-                        )
+                        json_path = self.convert_xml_to_json(str(item), str(converted_dir))
                         if json_path:
                             results.append(
                                 ConversionResult(
@@ -1232,17 +1221,14 @@ class FormatConverter:
                                     success=True,
                                     conversion_type="leica_xml_to_json",
                                     metadata_file=str(
-                                        converted_dir
-                                        / (Path(json_path).stem + "_metadata.json")
+                                        converted_dir / (Path(json_path).stem + "_metadata.json")
                                     ),
                                 )
                             )
 
                     # --- GraphPad Prism (.pzfx, XML-based) → JSON ---
                     elif suffix == ".pzfx":
-                        json_path = self.convert_xml_to_json(
-                            str(item), str(converted_dir)
-                        )
+                        json_path = self.convert_xml_to_json(str(item), str(converted_dir))
                         if json_path:
                             results.append(
                                 ConversionResult(
@@ -1251,8 +1237,7 @@ class FormatConverter:
                                     success=True,
                                     conversion_type="pzfx_to_json",
                                     metadata_file=str(
-                                        converted_dir
-                                        / (Path(json_path).stem + "_metadata.json")
+                                        converted_dir / (Path(json_path).stem + "_metadata.json")
                                     ),
                                 )
                             )
@@ -1308,13 +1293,29 @@ class FormatConverter:
         # describe everything on disk after merging any previous manifest, so a
         # later incremental run no longer looks like the investigation total
         # (Group-2 defect 12).
+        #
+        # Portability: every recorded path is RELATIVE (POSIX separators) — to
+        # the data root for ``source``, to the conversion output root for
+        # ``target``/``metadata_file`` — with the two roots named by basename.
+        # The manifest therefore survives the investigation being moved or
+        # copied (the historical manifest embedded absolute/tmp paths and made
+        # a placed investigation non-relocatable).
+        def _rel(path_value: Any, root: Path) -> Any:
+            if not path_value:
+                return path_value
+            try:
+                return Path(str(path_value)).resolve().relative_to(root.resolve()).as_posix()
+            except (ValueError, OSError):
+                # Outside *root* (or unresolvable): keep the basename only.
+                return Path(str(path_value)).name
+
         run_conversions = [
             {
-                "source": r.source_file,
-                "target": r.target_file,
+                "source": _rel(r.source_file, folder),
+                "target": _rel(r.target_file, output_path),
                 "success": r.success,
                 "type": r.conversion_type,
-                "metadata_file": r.metadata_file,
+                "metadata_file": _rel(r.metadata_file, output_path),
                 "error": r.error_message,
             }
             for r in results
@@ -1340,8 +1341,20 @@ class FormatConverter:
         manifest = {
             "conversion_date": datetime.now().isoformat(),
             "run_scope": "conversion_run",
-            "source_folder": str(folder),
-            "output_folder": str(output_dir),
+            # Relative-path scheme (documented for consumers):
+            # ``source`` / ``target`` / ``metadata_file`` are relative to
+            # ``source_root`` / ``output_root`` respectively; the roots are
+            # recorded by basename only, so no machine-specific path is stored.
+            "path_scheme": "relative",
+            "path_scheme_note": (
+                "conversions[].source is relative to source_root; "
+                "conversions[].target and conversions[].metadata_file are "
+                "relative to output_root; both roots are basenames"
+            ),
+            "source_root": Path(folder).name,
+            "output_root": Path(output_dir).name,
+            "source_folder": Path(folder).name,
+            "output_folder": Path(output_dir).name,
             "total_files": len(results),
             "successful_conversions": len([r for r in results if r.success]),
             "failed_conversions": len([r for r in results if not r.success]),

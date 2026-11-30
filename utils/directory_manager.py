@@ -330,9 +330,7 @@ class DirectoryManager:
         # Existing-entry check (is_symlink() covers dangling links, for which
         # exists() is False).
         if link_path.is_symlink() or link_path.exists():
-            if _is_link_like(link_path) and os.path.realpath(link_path) == os.path.realpath(
-                target
-            ):
+            if _is_link_like(link_path) and os.path.realpath(link_path) == os.path.realpath(target):
                 logger.info(f"Investigation link already registered: {link_path} -> {target}")
                 return link_path
             logger.error(f"Refusing to replace existing investigation entry: {link_path}")
@@ -342,9 +340,7 @@ class DirectoryManager:
             link_path.symlink_to(target, target_is_directory=True)
         except OSError as exc:
             if os.name != "nt":
-                logger.error(
-                    f"Error creating investigation link {link_path}: {exc}", exc_info=True
-                )
+                logger.error(f"Error creating investigation link {link_path}: {exc}", exc_info=True)
                 return None
             # Windows fallback: directory junction (no admin/developer-mode
             # privilege needed) — behaves as a directory for is_dir()/iterdir().

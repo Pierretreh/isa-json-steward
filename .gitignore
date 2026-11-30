@@ -115,7 +115,6 @@ exports/
 output/
 
 # Profile directories (load via --profile flag)
-domain-profile/
 *-profile/
 
 # Large data files
@@ -125,6 +124,13 @@ domain-profile/
 *.docx
 *.pptx
 *.ppt
+
+# Committed test fixtures: the neutral ELN archive ships tiny placeholder
+# attachment files on purpose, so they must survive the data-file ignores
+# above (tests/batch_processing/test_eln_archive_core.py asserts they are
+# materialized).
+!tests/batch_processing/fixtures/**/*.docx
+!tests/batch_processing/fixtures/**/*.xlsx
 
 # Cached ontologies
 ontologies/cached/

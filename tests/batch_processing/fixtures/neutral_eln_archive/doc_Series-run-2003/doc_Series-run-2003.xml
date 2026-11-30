@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<archivalDocument docId="2003">
+  <name>Series run</name>
+  <type>NORMAL</type>
+  <createdBy>analyst@example.org</createdBy>
+  <creationDate>2026-02-04T08:00:00Z</creationDate>
+  <lastModifiedDate>2026-02-04T11:00:00Z</lastModifiedDate>
+  <folderId>5003</folderId>
+  <folderName>Neutral ELN notebook</folderName>
+  <listFields>
+    <field id="300">
+      <fieldName>Data</fieldName>
+      <fieldType>TEXT</fieldType>
+      <fieldData><![CDATA[<p>A short series was prepared with mixing and dilution steps. The vehicle control and CompoundB samples were incubated for 1 h.</p>
+<p>C1 (1) vehicle 2 mM for 1 h<br>C2 (2) CompoundB 20 uM for 1 h</p>]]></fieldData>
+    </field>
+  </listFields>
+</archivalDocument>

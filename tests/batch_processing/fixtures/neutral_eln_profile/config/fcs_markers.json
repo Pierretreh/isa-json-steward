@@ -1,0 +1,9 @@
+{
+  "_metadata": {
+    "description": "Neutral empty FCS marker configuration.",
+    "version": "1.0"
+  },
+  "channel_markers": {},
+  "known_operators": [],
+  "instrument_aliases": {}
+}

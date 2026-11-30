@@ -23,16 +23,16 @@ GUI-module guidance for AI coding agents. Project-wide context:
 
 | page_id | Class | File | Key testIds |
 |---------|-------|------|-------------|
-| dashboard | `DashboardPage` | `pages/dashboard.py` | `page.dashboard.createInvestigationButton`, `.createStudyButton`, `.openRecentStudyButton`, `.browseOntologyButton`, `.runBatchButton` |
-| studies | `StudiesPage` | `pages/studies.py` | `page.studies.studiesTree`, `.refreshButton`, `.createInvestigationButton`, `.createStudyButton`, `.deleteButton` |
+| dashboard | `DashboardPage` | `pages/dashboard.py` | `page.dashboard.createInvestigationButton`, `.createStudyButton`, `.openRecentStudyButton`, `.browseOntologyButton`, `.runBatchButton`, `.profileValue` |
+| studies | `StudiesPage` | `pages/studies.py` | `page.studies.studiesTree`, `.refreshButton`, `.createInvestigationButton`, `.createStudyButton`, `.deleteButton`, `.profileFilterCombo`, `.bindProfileButton` |
 | process_sequence | `ProcessSequencePage` | `pages/process_sequence.py` | `page.process_sequence.processTree`, `.addProcessButton`, `.removeProcessButton`, `.saveButton`, `.validateButton`, `.inputsList`, `.outputsList`, `.selectInputsButton`, `.selectOutputsButton`, `.parameterValueField_<n>` |
 | materials | `MaterialsPage` | `pages/materials.py` | `page.materials.materialsTable`, `.typeFilter`, `.addButton`, `.editButton`, `.deleteButton`, `.refreshButton` |
 | assays | `AssaysPage` | `pages/assays.py` | `page.assays.assaysTable`, `.templateCombo`, `.addButton`, `.editButton`, `.deleteButton` |
 | files | `FilesPage` | `pages/files.py` | `page.files.fileTree`, `.filterCombo`, `.searchField`, `.refreshButton`, `.exportButton`, `.deleteButton` |
 | images | `ImagesPage` | `pages/images.py` | `page.images.rawImagesList`, `.processedImagesList`, `.importButton`, `.convertButton`, `.refreshButton` |
-| ontology | `OntologyBrowserPage` | `pages/ontology_browser.py` | `page.ontology.ontologyTree`, `.searchField`, `.searchButton`, `.clearButton`, `.expandAllButton`, `.collapseAllButton`, `.categoryCombo`, `.legendButton`, `.termDescription` |
+| ontology | `OntologyBrowserPage` | `pages/ontology_browser.py` | `page.ontology.ontologyTree`, `.searchField`, `.searchButton`, `.clearButton`, `.expandAllButton`, `.collapseAllButton`, `.categoryCombo`, `.legendButton`, `.termDescription`, `.sourceLabel` |
 | templates | `TemplatesPage` | `pages/templates.py` | `page.templates.templateList`, `.typeCombo`, `.createButton`, `.editButton`, `.importButton`, `.exportButton` |
-| settings | `SettingsPage` | `pages/settings.py` | `page.settings.saveButton`, `.resetButton`, `.themeCombo`, `.baseUrlField`, `.<x>Check` toggles, `.<x>Spin`/`.<x>Field` inputs |
+| settings | `SettingsPage` | `pages/settings.py` | `page.settings.saveButton`, `.resetButton`, `.themeCombo`, `.baseUrlField`, `.profileValueLabel`, `.<x>Check` toggles, `.<x>Spin`/`.<x>Field` inputs |
 
 ## 3. Dialog inventory
 
@@ -51,12 +51,15 @@ minus a trailing `Dialog`, lowerCamelCased.
 | `InvestigationDialog` | `dialogs/investigation_dialog.py` | `dialog.investigation.idField`, `.titleField`, `.descriptionField`, `.createButton`, `.cancelButton` |
 | `ImageConverterDialog` | `dialogs/image_converter.py` | `dialog.imageConverter.filePathField`, `.browseButton`, `.descriptionField`, `.convertButton`, `.cancelButton` |
 | `TemplateEditorDialog` | `dialogs/template_editor.py` | `dialog.templateEditor.nameField`, `.descriptionField`, `.jsonEditor`, `.formatButton`, `.parametersTable`, `.addParameterButton`, `.saveButton`, `.unitCombo_<n>`, `.removeButton_<n>` |
-| `BatchProcessingDialog` | `dialogs/batch_processing.py` | `dialog.batchProcessing.dataRootField`, `.outputDirField`, `.investigationIdField`, `.startButton`, `.cancelButton`, `.experimentTree`, `.openFolderButton`, `.logView` |
+| `BatchProcessingDialog` | `dialogs/batch_processing.py` | `dialog.batchProcessing.dataRootField`, `.outputDirField`, `.investigationIdField`, `.detectionLabel`, `.startButton`, `.cancelButton`, `.bindProfileCheck`, `.experimentTree`, `.openFolderButton`, `.logView` |
 
 Shell IDs: `window.main`, `window.main.contentStack`, `sidebar.title`,
 `sidebar.scrollArea`, `sidebar.navButton.<page_id>`,
-`statusBar.messageLabel`, `statusBar.investigationLabel`,
-`statusBar.studyLabel`, `statusBar.progressBar`.
+`statusBar.messageLabel`, `statusBar.profileLabel`,
+`statusBar.investigationLabel`, `statusBar.studyLabel`,
+`statusBar.progressBar`. Runtime-only dialog:
+`dialog.profileMismatch` (`.readOnlyButton`, `.continueButton`,
+`.switchButton`).
 
 ## 4. Styling rules
 
@@ -117,3 +120,82 @@ documents the gap rather than blocking on it).
 3. Read `reports/gui_events.jsonl` (schema `isa-gui/event/1`) for the event
    trail, and the newest `crash_reports/<ts>/` bundle (see
    [`../AGENTS.md`](../AGENTS.md) section 7) if a crash occurred.
+
+## 7. Profiles & batch detection (profile-neutral)
+
+- The GUI is profile-neutral: it boots and every page works with no profile
+  (built-in neutral `config/`). A profile is selected with `--profile` or
+  `ISA_STEWARD_PROFILE`; `HeadlessGui.start()` additionally auto-discovers a
+  `*-profile/` directory in the repo root. Never hard-code a private profile
+  path or name in `gui/`.
+- `BatchProcessingDialog`
+  ([`dialogs/batch_processing.py`](dialogs/batch_processing.py)) inspects the
+  *Data root* field automatically and shows the neutral one-line summary in
+  `dialog.batchProcessing.detectionLabel` — e.g.
+  `Detected: Experiment folders — N folders …`,
+  `Detected: ResearchSpace ELN archive — …`, or
+  `Detected: Unrecognised input …`. Detection is generic, never blocks the
+  dialog, and gets a neutral message for empty/unknown folders.
+- Keep detection, classification and page wording free of project-specific
+  vocabulary: the denylist guard
+  ([`../tests/test_core_is_profile_agnostic.py`](../tests/test_core_is_profile_agnostic.py))
+  scans `gui/` as well as the rest of the core tree.
+
+## 8. Soft profile binding, read-only mode and ontology provenance
+
+The core stores an optional ``profile`` block on each investigation JSON
+(`utils.profile_binding.read_binding/write_binding/binding_matches/
+describe_binding`). The GUI only *reads* it by default; writing happens on
+explicit actions (new investigation; Studies "Bind to active profile";
+batch `dialog.batchProcessing.bindProfileCheck`).
+
+- **Status bar**: `statusBar.profileLabel` shows
+  `Profile: <name> (<id>)` or `Profile: neutral (core)`; its tooltip lists
+  root, source (`profile`/`core`/`none`), namespace and `fallback_files`.
+  Populated from `get_profile().get_profile_identity()` at startup;
+  `StatusBar.set_active_profile(identity)` is the test-facing setter.
+  Formatters live in [`profile_display.py`](profile_display.py).
+- **Studies page**: the tree's fourth column classifies each investigation
+  as `This profile` / `Unbound (legacy)` / `Other profile: <name>`.
+  `page.studies.profileFilterCombo` filters All / This profile / Unbound and
+  persists the choice in QSettings under `studies/profile_filter` (restored
+  on every `refresh()`). The details panel shows `Binding: …` plus
+  `Active profile: …`; `page.studies.bindProfileButton` appears only for
+  unbound/mismatched investigations, asks for confirmation, then calls
+  `write_binding` on that investigation JSON and refreshes. Bindings are
+  **never** rewritten implicitly.
+- **Mismatch flow**: opening an investigation whose binding does not match
+  the active identity calls
+  [`StudiesPage.resolve_profile_mismatch()`](pages/studies.py) — a helper
+  with an injectable `prompt(inv_id, binding)` so tests never touch a modal.
+  Choices: `read-only` (default; `MainWindow.set_read_only(True)`), `continue`
+  and `switch` (offered only when an explicit profile root is known).
+- **Read-only mode**: `BasePage.set_read_only()` disables tagged buttons
+  whose final testId segment is `saveButton`/`addButton`/`deleteButton`/
+  `validateButton` (override `_editable_widgets()` for other surfaces),
+  remembering prior enabled states. `MainWindow.set_read_only()` applies it
+  to every page, stops the auto-save timer, skips `save_data()` in
+  `closeEvent`, and restores editing (and auto-save) on "Continue anyway" or
+  when a matching/unbound investigation is opened. `MainWindow` tracks
+  `current_investigation_binding` for that restore.
+- **Dashboard/settings**: `page.dashboard.profileValue` and
+  `page.settings.profileValueLabel` report the identity (id/name/root/
+  source/namespace/fallbacks). Settings offers **no** profile switching; its
+  "Ontologies Root" field is read-only and shows
+  `get_profile().get_ontologies_root()` — the effective `profile.json`
+  ontologies path `OntologyManager` uses (Save preserves the configured
+  relative value).
+- **Ontology provenance**: `page.ontology.sourceLabel` renders
+  `Ontology source: <profile name> — <file>` or
+  `Ontology source: none (no ontology found)` from
+  `OntologyManager.source_info()`. `_load_ontology()` clears
+  `ontology_data`, filters terms by the **manager's** namespace
+  (`manager.namespace_uri`, not the live profile), and reloads when the
+  manager identity `(profile_id, base_path)` changes even if the tree is
+  non-empty.
+- **Batch opt-in**: `dialog.batchProcessing.bindProfileCheck` (default off)
+  plumbs through `gui/batch_config.BatchConfig.bind_profile` →
+  `gui/batch_runner.BatchWorker` → `BatchProcessor(bind_profile=...)`. It
+  only writes the investigation `profile` block (provenance); study output
+  and re-run byte-identity are unaffected.
+- Tests: [`../tests/gui/test_profile_binding_ui.py`](../tests/gui/test_profile_binding_ui.py).

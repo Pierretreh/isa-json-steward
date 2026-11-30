@@ -686,7 +686,9 @@ class TestSettingsFormPolish:
 
         window, _config_path = make_settings_window()
         page = window.pages["settings"]
-        assert len(page._form_layouts) == 8
+        # Nine sections: the eight configuration sections plus the read-only
+        # "Active Profile" section.
+        assert len(page._form_layouts) == 9
         for form in page._form_layouts:
             assert form.labelAlignment() == Qt.AlignmentFlag.AlignLeft
             assert form.formAlignment() == Qt.AlignmentFlag.AlignLeft

@@ -1,0 +1,8 @@
+{
+  "_metadata": {
+    "description": "Neutral empty protein/drug name map.",
+    "version": "1.0"
+  },
+  "protein_names": {},
+  "drug_names": {}
+}

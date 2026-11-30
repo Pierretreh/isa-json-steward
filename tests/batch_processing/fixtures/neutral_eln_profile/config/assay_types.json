@@ -1,0 +1,66 @@
+{
+  "_metadata": {
+    "description": "Neutral assay registry for the core ELN tests: generic measurement / documentation / fluorescence / microscopy entries with project-agnostic vocabulary.",
+    "version": "1.0"
+  },
+  "default_assay": "documentation",
+  "assays": {
+    "measurement": {
+      "name": "Measurement assay",
+      "measurement_type": {
+        "annotationValue": "measurement",
+        "termSource": "OBI",
+        "termAccession": "http://purl.obolibrary.org/obo/OBI_0000070"
+      },
+      "technology_type": {
+        "annotationValue": "measurement device",
+        "termSource": "OBI"
+      },
+      "protocols": ["assay measurement assay"],
+      "file_extensions": [".csv", ".fcs", ".png"],
+      "name_keywords": ["measurement", "readout"]
+    },
+    "documentation": {
+      "name": "Documentation assay",
+      "measurement_type": {
+        "annotationValue": "documentation",
+        "termSource": "OBI"
+      },
+      "technology_type": {
+        "annotationValue": "documentation",
+        "termSource": "OBI"
+      },
+      "protocols": ["assay documentation assay"],
+      "file_extensions": [".docx", ".pdf", ".pptx"],
+      "name_keywords": ["documentation", "notes", "protocol"]
+    },
+    "fluorescence": {
+      "name": "Fluorescence assay",
+      "measurement_type": {
+        "annotationValue": "fluorescence measurement",
+        "termSource": "OBI"
+      },
+      "technology_type": {
+        "annotationValue": "fluorescence microscopy",
+        "termSource": "OBI"
+      },
+      "protocols": ["assay fluorescence assay"],
+      "file_extensions": [".xlsx", ".xls", ".csv", ".png", ".tif", ".tiff"],
+      "name_keywords": ["fluorescence", "intensity"]
+    },
+    "microscopy": {
+      "name": "Microscopy assay",
+      "measurement_type": {
+        "annotationValue": "microscopy",
+        "termSource": "OBI"
+      },
+      "technology_type": {
+        "annotationValue": "microscopy",
+        "termSource": "OBI"
+      },
+      "protocols": ["assay microscopy assay"],
+      "file_extensions": [".czi", ".tif", ".tiff", ".png"],
+      "name_keywords": ["microscopy", "microscope"]
+    }
+  }
+}

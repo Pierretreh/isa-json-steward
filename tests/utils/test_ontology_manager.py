@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from rdflib import Namespace
 
+from utils.config_loader import ProfileIdentity
 from utils.ontology_manager import OntologyManager
 
 
@@ -341,3 +342,106 @@ class TestLazyProjectNamespace:
         )
         nodes2 = {str(n) for n in graph2.all_nodes()}
         assert "https://example.org/export2#Investigation" in nodes2
+
+
+@pytest.mark.unit
+class TestOntologyPerProfileCache:
+    """Per-profile graph cache partitioning and provenance reporting."""
+
+    def setup_method(self):
+        OntologyManager.clear_cache()
+
+    def teardown_method(self):
+        OntologyManager.clear_cache()
+
+    @staticmethod
+    def _identity(profile_id, name):
+        return ProfileIdentity(
+            id=profile_id,
+            name=name,
+            namespace=f"https://example.org/{profile_id}#",
+            version="1.0.0",
+            root=name,
+            source="profile",
+        )
+
+    @staticmethod
+    def _write_ontology(directory, class_local, label):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "onto.ttl").write_text(
+            "@prefix ex: <https://example.org/onto#> .\n"
+            "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n"
+            "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
+            f"ex:{class_local} a owl:Class ;\n"
+            f'    rdfs:label "{label}" .\n',
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _labels(graph):
+        label_pred = "http://www.w3.org/2000/01/rdf-schema#label"
+        return {str(obj) for _s, pred, obj in graph if str(pred) == label_pred}
+
+    def test_source_info_reports_loaded_file(self, tmp_path):
+        ontology_dir = tmp_path / "alpha"
+        self._write_ontology(ontology_dir, "AlphaThing", "alpha")
+        manager = OntologyManager(
+            base_path=ontology_dir,
+            profile_identity=self._identity("alpha", "Alpha"),
+        )
+        manager.load_ontology()
+
+        info = manager.source_info()
+        assert info["profile_id"] == "alpha"
+        assert info["profile_name"] == "Alpha"
+        assert info["namespace"] == "https://example.org/alpha#"
+        assert info["found"] is True
+        assert info["ontology_file"].endswith("onto.ttl")
+        assert any("onto.ttl" in path for path in info["searched"])
+
+    def test_neutral_manager_reports_not_found(self, tmp_path):
+        manager = OntologyManager(
+            base_path=tmp_path / "empty",
+            profile_identity=self._identity("neutral", "default"),
+        )
+        manager.load_ontology()
+
+        info = manager.source_info()
+        assert info["profile_id"] == "neutral"
+        assert info["found"] is False
+        assert info["ontology_file"] is None
+        assert manager.loaded_from is None
+
+    def test_different_profiles_do_not_share_graphs(self, tmp_path):
+        alpha_dir = tmp_path / "alpha"
+        beta_dir = tmp_path / "beta"
+        self._write_ontology(alpha_dir, "AlphaThing", "alpha")
+        self._write_ontology(beta_dir, "BetaThing", "beta")
+
+        alpha = OntologyManager(
+            base_path=alpha_dir, profile_identity=self._identity("alpha", "Alpha")
+        )
+        beta = OntologyManager(base_path=beta_dir, profile_identity=self._identity("beta", "Beta"))
+        assert alpha._graph_cache_key != beta._graph_cache_key
+
+        alpha_graph = alpha.load_ontology()
+        beta_graph = beta.load_ontology()
+
+        assert alpha.loaded_from != beta.loaded_from
+        assert self._labels(alpha_graph) == {"alpha"}
+        assert self._labels(beta_graph) == {"beta"}
+
+    def test_same_profile_and_path_reuses_cache_without_sharing_mutable_graph(self, tmp_path):
+        ontology_dir = tmp_path / "alpha"
+        self._write_ontology(ontology_dir, "AlphaThing", "alpha")
+        identity = self._identity("alpha", "Alpha")
+
+        first = OntologyManager(base_path=ontology_dir, profile_identity=identity)
+        first_graph = first.load_ontology()
+        second = OntologyManager(base_path=ontology_dir, profile_identity=identity)
+        second_graph = second.load_ontology()
+
+        assert first._graph_cache_key == second._graph_cache_key
+        assert second_graph is not first_graph
+        assert len(second_graph) == len(first_graph)
+        assert second.loaded_from == first.loaded_from

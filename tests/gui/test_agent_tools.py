@@ -523,9 +523,8 @@ class TestBootProfile:
     def test_no_discovery_keeps_default_config(self, qapp, monkeypatch):
         """With nothing discovered, the default core config/ profile is kept.
 
-        (Workspace checkouts may legitimately contain a ``*-profile/`` dir --
-        e.g. the gitignored ``domain-profile/`` -- so discovery is stubbed to
-        ``None`` rather than assuming absence.)
+        (Workspace checkouts may legitimately contain a ``*-profile/`` dir,
+        so discovery is stubbed to ``None`` rather than assuming absence.)
         """
         import utils.config_loader as config_loader
         from gui.agent_tools.runtime import HeadlessGui

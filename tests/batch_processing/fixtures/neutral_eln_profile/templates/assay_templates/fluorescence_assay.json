@@ -1,0 +1,51 @@
+{
+  "@id": "https://example.org/assays/fluorescence_assay",
+  "@type": "neutral:FluorescenceAssay",
+  "name": "Fluorescence assay",
+  "description": "Generic fluorescence intensity measurement",
+  "measurementType": {
+    "annotationValue": "fluorescence measurement",
+    "termSource": "OBI"
+  },
+  "technologyType": {
+    "annotationValue": "fluorescence microscopy",
+    "termSource": "OBI"
+  },
+  "technologyPlatform": "fluorescence reader",
+  "parameters": [
+    {
+      "name": "excitation wavelength",
+      "description": "Excitation wavelength",
+      "defaultValue": "",
+      "unit": {
+        "annotationValue": "nanometer",
+        "termSource": "UO",
+        "termAccession": "http://purl.obolibrary.org/obo/UO_0000178"
+      }
+    },
+    {
+      "name": "emission wavelength",
+      "description": "Emission wavelength",
+      "defaultValue": "",
+      "unit": {
+        "annotationValue": "nanometer",
+        "termSource": "UO",
+        "termAccession": "http://purl.obolibrary.org/obo/UO_0000178"
+      }
+    }
+  ],
+  "inputs": [
+    {
+      "name": "sample",
+      "description": "Sample measured",
+      "materialType": "sample"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "fluorescence data",
+      "description": "Raw fluorescence output",
+      "materialType": "data"
+    }
+  ]
+}

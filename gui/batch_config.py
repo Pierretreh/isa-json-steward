@@ -29,9 +29,15 @@ class BatchConfig:
     output_dir: str = ""
     investigation_id: str = "inv_default"
     templates_root: str = ""
-    inv_inm_path: str = ""
+    reference_investigation: str = ""
+    #: Profile schema id for the ELN attachment ledger (resolved on the main
+    #: thread; empty = the neutral default).
+    attachment_ledger_schema: str = ""
     skip_conversion: bool = True
     skip_validation: bool = True
+    #: Opt-in: write the active profile identity into the generated
+    #: investigation JSON (provenance only; never changes study output).
+    bind_profile: bool = False
     # Validation layers to run in stage 7 (comma-separated subset of
     # ``schema,semantic,data_file,template,shacl,owl,ols``).  Empty string =
     # the code default: all six core layers, EXCEPT the optional ``ols`` layer.

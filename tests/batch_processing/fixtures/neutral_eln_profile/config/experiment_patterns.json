@@ -1,0 +1,52 @@
+{
+  "type_to_template": {
+    "measurement": "measurement_assay.json",
+    "documentation": "documentation_assay.json",
+    "fluorescence": "fluorescence_assay.json",
+    "microscopy": "microscopy_assay.json"
+  },
+  "type_name_aliases": {
+    "measurement": "measurement",
+    "documentation": "documentation",
+    "fluorescence": "fluorescence",
+    "microscopy": "microscopy"
+  },
+  "type_keywords": {
+    "measurement": ["measurement", "readout"],
+    "documentation": ["documentation", "notes", "protocol"],
+    "fluorescence": ["fluorescence", "intensity"],
+    "microscopy": ["microscopy", "microscope"]
+  },
+  "type_file_indicators": {
+    "measurement": [".czi", ".csv"],
+    "documentation": [".docx"],
+    "fluorescence": [".xlsx"],
+    "microscopy": [".czi"]
+  },
+  "eln_text_assay_keywords": {
+    "measurement": ["measurement", "readout"],
+    "documentation": ["documentation", "protocol"],
+    "fluorescence": ["fluorescence", "intensity"]
+  },
+  "subdirectory_assay_patterns": {
+    "measurement": "measurement",
+    "documentation": "documentation",
+    "microscopy": "microscopy",
+    "fluorescence": "fluorescence"
+  },
+  "subdirectory_processing_states": [
+    {"pattern": "raw", "state": "raw"},
+    {"pattern": "processed", "state": "processed"}
+  ],
+  "subdirectory_compensation_patterns": ["compensation"],
+  "subdirectory_timepoint_prefixes": {
+    "D": "Day",
+    "T": "Time",
+    "W": "Week"
+  },
+  "cell_type_map": {},
+  "assay_type_map": {
+    "measurement": ["measurement", "measurement device", "measurement"],
+    "documentation": ["documentation", "documentation", "documentation"]
+  }
+}

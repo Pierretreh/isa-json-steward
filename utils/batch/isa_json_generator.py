@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, cast
 from utils.batch.experiment_classifier import ExperimentClassification, ExperimentClassifier
 from utils.batch.factor_rules import WORKFLOW_SAMPLE_ID
 from utils.batch.folder_scanner import FileInventory, FolderMetadata
-from utils.config_loader import get_profile
+from utils.config_loader import get_profile, match_organism_hint
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -64,7 +64,7 @@ ONTOLOGY = {
         "termSource": "NCBITaxon",
         "termAccession": "http://purl.obolibrary.org/obo/NCBITaxon_10090",
     },
-    "organism_porcine": {
+    "organism_sus_scrofa": {
         "annotationValue": "Sus scrofa",
         "termSource": "NCBITaxon",
         "termAccession": "http://purl.obolibrary.org/obo/NCBITaxon_8121",
@@ -108,6 +108,26 @@ ONTOLOGY = {
         "annotationValue": "concentration",
         "termSource": "PATO",
         "termAccession": "http://purl.obolibrary.org/obo/PATO_0000033",
+    },
+    # Factor-type terms verified against the EBI OLS4 API (2026-11-30):
+    #   EFO:0000724 "timepoint", EFO:0000683 "replicate", EFO:0000324 "cell type".
+    # EFO has no generic "cell line" root term (exact-label lookup returns
+    # none), so ``cell_line`` factors use EFO:0000324 ("cell type"), the ISA
+    # factor-type for cell identity; the factor's own name stays "cell_line".
+    "timepoint": {
+        "annotationValue": "timepoint",
+        "termSource": "EFO",
+        "termAccession": "http://www.ebi.ac.uk/efo/EFO_0000724",
+    },
+    "replicate": {
+        "annotationValue": "replicate",
+        "termSource": "EFO",
+        "termAccession": "http://www.ebi.ac.uk/efo/EFO_0000683",
+    },
+    "cell_line": {
+        "annotationValue": "cell type",
+        "termSource": "EFO",
+        "termAccession": "http://www.ebi.ac.uk/efo/EFO_0000324",
     },
     "treatment_compound": {
         "annotationValue": "chemical substance",
@@ -250,10 +270,10 @@ ONTOLOGY = {
 def _factor_type_for(name: str, eln_mode: bool = False) -> Dict[str, str]:
     """Return the ontology term for a factor *name* (S8 fix).
 
-    For ELN (INM) records, ``well`` / ``process_step`` / ``modifier`` /
+    For ELN records, ``well`` / ``process_step`` / ``modifier`` /
     ``dilution_ratio`` / ``excipient`` carry a type appropriate to what they
     describe instead of a CHEBI chemical substance.  Non-ELN records keep the
-    historic mapping so the inv_ukf conversion stays byte-stable.
+    historic mapping so non-ELN conversions stay byte-stable.
     """
     if name == "concentration" or name.endswith("_concentration"):
         return ONTOLOGY["concentration"]
@@ -261,8 +281,26 @@ def _factor_type_for(name: str, eln_mode: bool = False) -> Dict[str, str]:
         return ONTOLOGY["treatment_compound"]
     if name == "eye":
         return ONTOLOGY["eye"]
+    # Non-ELN records keep the historic mapping so non-ELN conversions stay
+    # byte-stable (the real non-ELN conversion baseline depends on this).
     if not eln_mode:
         return ONTOLOGY["treatment_compound"]
+    # ELN records only: a timepoint / replicate / cell line is not a
+    # "chemical substance" (the historical default), so map each to a
+    # defensible ontology term.  ``incubation_time`` is deliberately NOT in
+    # this set: the ELN incubation factor keeps its established UO ``time``
+    # type below, which the real conversion baseline depends on.
+    if name in ("time_point", "timepoint", "sampling_time"):
+        return ONTOLOGY["timepoint"]
+    if name in (
+        "replicate",
+        "replicate_id",
+        "biological_replicate",
+        "technical_replicate",
+    ):
+        return ONTOLOGY["replicate"]
+    if name in ("cell_line", "cellline", "cell_type"):
+        return ONTOLOGY["cell_line"]
     if name in ("well", "condition"):
         return ONTOLOGY["position"]
     if name == "process_step":
@@ -284,7 +322,7 @@ def _factor_display_name(name: str, eln_mode: bool = False) -> str:
     """Return the human factor name.
 
     ELN records use spaced names ("process step", "dilution ratio"); non-ELN
-    records keep the historic behaviour so inv_ukf stays byte-stable.
+    records keep the historic behaviour so non-ELN conversions stay byte-stable.
     """
     if name == "treatment":
         return "treatment compound"
@@ -365,9 +403,7 @@ def _public_release_date() -> str:
     warnings) without a code change.  Unset keeps the historic empty value.
     """
     try:
-        return str(
-            get_profile().get_investigation_defaults().get("public_release_date") or ""
-        )
+        return str(get_profile().get_investigation_defaults().get("public_release_date") or "")
     except Exception:  # noqa: BLE001 - defensive
         return ""
 
@@ -402,18 +438,17 @@ def _get_drug_names() -> Dict[str, str]:
 _SIDECAR_DIR_MARKER_RE = re.compile(r"\s*\([^)]*\)\s*$")
 
 
-#: A construct label glued to the following token ("pVV019Eylea"):
-#: the ``pVV\\d+`` treatment regex would backtrack to ``pVV01`` (its
-#: ``(?![A-Za-z])`` look-ahead rejects the trailing letter but does not stop
-#: the digit itself from being dropped — Group-6 defect S10).
-_GLUED_PVV_RE = re.compile(
-    r"(?i)(pVV[ \t]*0*\d{1,3})(?=[A-Za-z])", re.IGNORECASE
-)
+def _split_glued_token(name: str) -> str:
+    """Insert a space between a profile-declared glued token and a word.
 
-
-def _split_glued_pvv(name: str) -> str:
-    """Insert a space between a construct label and a following word."""
-    return _GLUED_PVV_RE.sub(r"\1 ", name or "")
+    The split pattern is profile config
+    (``experiment_patterns.glued_token_pattern``); with no declaration names
+    are scanned unchanged.
+    """
+    pattern = get_profile().get_glued_token_pattern()
+    if pattern is None:
+        return name or ""
+    return pattern.sub(r"\1 ", name or "")
 
 
 def _is_sidecar_dir_name(part: str) -> bool:
@@ -421,7 +456,7 @@ def _is_sidecar_dir_name(part: str) -> bool:
 
     Sidecar dirs may carry a trailing export marker (``Medium.tif_files
     (genommen)``); strip it before the ``*_files`` test so channel-split
-    tiles inside such dirs are kept (GLUE full-run defect: without the
+    tiles inside such dirs are kept (full-run defect: without the
     strip, ``Medium_c0x0-1388y0-1040.tif`` inside
     ``Medium.tif_files (genommen)`` was wrongly dropped as a pyramidal
     tile while its ``_metadata.xml`` sidecar survived).
@@ -535,6 +570,10 @@ class ISAJsonGenerator:
         self.templates_root = templates_root
         self.classifier = ExperimentClassifier(templates_root)
         self.logger = logging.getLogger(__name__)
+
+        # Optional partner label consumed by ``_build_investigation_comments``
+        # (set by the batch processor from the CLI/API ``partner`` value).
+        self.investigation_partner: Optional[str] = None
 
         # FCS acquisition summaries cached per experiment folder (feature 1,
         # Phase 1 of the merge plan).  Populated by :meth:`_extract_fcs_summary`
@@ -655,7 +694,7 @@ class ISAJsonGenerator:
             _add("endotoxin")
             return keys
 
-        # Profile-defined assay types (e.g. the GLUE profile's ``frap``):
+        # Profile-defined assay types (e.g. a profile's ``frap``):
         # the hardcoded keyword set below covers only the core assay
         # vocabulary, so a profile-defined type could never win over the
         # generic ``microscopy`` fallback.  Match the profile's type keywords
@@ -688,9 +727,8 @@ class ISAJsonGenerator:
             # files are band scans (``Proteine_..._GAPDH/NFkB_...``).  Checked
             # FIRST so a WB plate is not misclassified as plain fluorescence
             # microscopy (Fix 4 / E69).
-            if (
-                re.search(r"(?<![0-9a-z])wb(?![0-9a-z])", folder_lower)
-                and any(k in joined for k in ("proteine", "gapdh", "nfkb"))
+            if re.search(r"(?<![0-9a-z])wb(?![0-9a-z])", folder_lower) and any(
+                k in joined for k in ("proteine", "gapdh", "nfkb")
             ):
                 _add("wb")
                 matched = True
@@ -752,24 +790,22 @@ class ISAJsonGenerator:
     ) -> str:
         """Detect the organism from file/subfolder names AND the folder name.
 
-        Freiburg flow files are named after their tissue: ``poriceRetina`` /
-        ``PorcineRetina`` -> porcine (``Sus scrofa``); ``MZ`` / ``HRMVEC``
-        -> human (``Homo sapiens``).  Slidescanner/TUNEL experiments on
-        porcine retina inserts carry no ``porice`` token in the file names
-        but the FOLDER name says so (``Explant_Retina auf Insert`` /
-        ``Probeschnitte auf Insert`` / ``Augenbecher``), so the folder name
-        is consulted as well.  Defaults to ``human``.
+        The keywords are profile vocabulary: the active profile's ordered
+        ``organism_hints`` rules (``profile.json``) are matched against the
+        joined names, first match wins.  The folder name is consulted too,
+        because an experiment may be organised under an organism/tissue-named
+        folder while its individual files carry no such token.  Defaults to
+        ``human`` when the profile declares no matching hint.
         """
         names = list(file_names or []) + list(subfolder_names or [])
-        joined = " ".join(names).lower()
+        joined = " ".join(names)
         if folder_name:
-            joined = joined + " " + folder_name.lower()
-        porcine_tokens = ("porice", "porcine", "explant", "insert", "augenbecher")
-        if any(tok in joined for tok in porcine_tokens):
-            return "porcine"
-        if "mz" in joined or "hrmvec" in joined:
-            return "human"
-        return "human"
+            joined = joined + " " + folder_name
+        try:
+            hints = get_profile().get_organism_hints()
+        except Exception:  # pragma: no cover - defensive
+            hints = []
+        return match_organism_hint(joined, hints) or "human"
 
     def _get_factor_rules_extractor(self):
         """Return a :class:`FactorRulesExtractor` for the active profile.
@@ -1142,11 +1178,11 @@ class ISAJsonGenerator:
         extractor = self._get_factor_rules_extractor()
         if extractor is not None:
             try:
-                # Defect S10: scan the de-glued folder/file names so a
-                # construct written ``pVV019Eylea`` is not truncated.
+                # Scan the profile-de-glued folder/file names so a glued
+                # token is not truncated.
                 result = extractor.extract(
-                    _split_glued_pvv(folder_name),
-                    [_split_glued_pvv(str(name)) for name in (file_names or [])],
+                    _split_glued_token(folder_name),
+                    [_split_glued_token(str(name)) for name in (file_names or [])],
                     subfolder_names,
                     text=text,
                 )
@@ -1168,10 +1204,8 @@ class ISAJsonGenerator:
                             # Split the glued unit suffix (e.g. "0.015um",
                             # "15mm") from the number so the REAL unit
                             # (mM vs µM) is preserved alongside the float.
-                            um = re.search(
-                                r"(uM|mM|µM|ug/ml|µg/ml)\s*$", c, re.IGNORECASE
-                            )
-                            unit = (um.group(1).lower().replace("µ", "u") if um else "um")
+                            um = re.search(r"(uM|mM|µM|ug/ml|µg/ml)\s*$", c, re.IGNORECASE)
+                            unit = um.group(1).lower().replace("µ", "u") if um else "um"
                             num = re.sub(r"[^0-9,.]", "", c).replace(",", ".")
                             try:
                                 fval = float(num)
@@ -1181,9 +1215,7 @@ class ISAJsonGenerator:
                                 meta["concentrations"].append(fval)
                                 meta["concentrations_raw"].append(c)
                                 meta["concentration_units"][fval] = (
-                                    "mM"
-                                    if unit == "mm"
-                                    else ("ug/ml" if unit == "ug/ml" else "uM")
+                                    "mM" if unit == "mm" else ("ug/ml" if unit == "ug/ml" else "uM")
                                 )
 
                     variants = factor_values.get("protein_variant") or factor_values.get(
@@ -1198,11 +1230,11 @@ class ISAJsonGenerator:
                 self.logger.debug("Factor rule extraction failed: %s", exc)
 
         # Extract known drug/treatment names (profile name maps).  Drugs are
-        # matched against the FOLDER name AND the file names: Freiburg
+        # matched against the FOLDER name AND the file names:
         # slidescanner/TUNEL experiments name the compound in the FILES
         # (e.g. "Amfenac 0,015uM.ndpi") while the folder only says "Explant".
-        scan_names = [_split_glued_pvv(folder_name)] + [
-            _split_glued_pvv(str(name)) for name in (file_names or [])
+        scan_names = [_split_glued_token(folder_name)] + [
+            _split_glued_token(str(name)) for name in (file_names or [])
         ]
         for drug_key in _get_drug_names():
             needle = drug_key.lower()
@@ -1266,9 +1298,8 @@ class ISAJsonGenerator:
                 if val not in meta["time_points_hours"]:
                     meta["time_points_hours"].append(val)
 
-        # Organism: detect from file/subfolder names AND the folder name
-        # (poriceRetina / PorcineRetina / "Explant" / "Insert" -> porcine,
-        # MZ / HRMVEC -> human) instead of defaulting every study to
+        # Organism: detect from file/subfolder names AND the folder name via
+        # the profile's organism hints instead of defaulting every study to
         # "human".
         meta["organism"] = self._detect_organism(
             file_names or [], subfolder_names or [], folder_name
@@ -1392,7 +1423,7 @@ class ISAJsonGenerator:
         # treatment and concentration list from THOSE so the title only lists
         # treatments/concentrations that actually exist in the study (and no
         # phantom concentrations parsed from the experiment name, e.g. the
-        # 0.022/0.046 µM misparsed from pVV022/pVV046 protein names).  Fall
+        # concentration misparsed from a protein code).  Fall
         # back to the experiment-name metadata when no combinations exist.
         treatments = []
         combo_concs: List[str] = []
@@ -1484,8 +1515,9 @@ class ISAJsonGenerator:
 
     @staticmethod
     def _dedupe_labels(values: List[str]) -> List[str]:
-        """Drop duplicate display labels ("PPEP-1" vs "PPEP1", "pVV022" vs
-        "pVV022 protein variant") while preserving first-seen order."""
+        """Drop duplicate display labels ("ABC-1" vs "ABC1", "ABC022" vs
+        "ABC022 protein variant") while preserving first-seen order."""
+
         def norm(s: str) -> str:
             return re.sub(r"[^a-z0-9]", "", s.lower())
 
@@ -1499,7 +1531,7 @@ class ISAJsonGenerator:
             for prev in kept_norms:
                 # Skip only when the candidate is redundant: equal to a kept
                 # label, or a >=3-char fragment contained in a MORE specific
-                # kept label ("pVV022" in "pVV022 protein variant").  The
+                # kept label ("ABC022" in "ABC022 protein variant").  The
                 # reverse direction must not fire or a short kept label
                 # ("PP") would swallow a longer candidate ("PPEP-1").
                 if n == prev or (len(n) >= 3 and n in prev):
@@ -1519,6 +1551,8 @@ class ISAJsonGenerator:
         per-sample combinations cannot carry (one value per factor per
         sample): every treatment/protein token the engine extracted is listed
         so nothing extracted from the folder names is invisible in the output.
+        ELN observation/provenance comments come from the profile's
+        ``provenance_comments`` hook, not from here.
         """
         comments = [
             {"name": "Experiment ID", "value": exp_meta.get("experiment_id", "")},
@@ -1529,86 +1563,29 @@ class ISAJsonGenerator:
         drugs = self._dedupe_labels(list(exp_meta.get("drugs") or []))
         variants = self._dedupe_labels(list(exp_meta.get("protein_variants") or []))
         if exp_meta.get("eln"):
-            # Group-7 defect S5: for an ELN record the arm-level treatment
-            # values are the canonical panel (pVV018 + pVV022), while the
-            # rule-engine ``drugs`` list keeps only the first match and uses
-            # the display name ("pVV022 protein variant").  Prefer the arm
-            # panel when the study carries one.
-            declared_treatments = self._dedupe_labels(
-                [
-                    str(item)
-                    for item in (exp_meta.get("factor_values") or {}).get(
-                        "treatment"
-                    )
-                    or []
-                    if str(item).lower().startswith("pvv")
-                ]
-            )
-            if declared_treatments:
-                drugs = declared_treatments
-        # Group-7 defect S5: the rule engine keeps ONE treatment per scanned
-        # name, so a two-protein series (120155/120317/120376/122150) listed
-        # only its first protein.  Every protein variant the study carries is
-        # a treatment of the series, so the comment lists the full panel.
+            # The arm-level treatment values are the canonical panel; let the
+            # profile supply them when its protocol defines one.
+            semantics = get_profile().get_eln_semantics()
+            panel_hook = getattr(semantics, "treatment_panel", None)
+            panel = panel_hook(exp_meta) if callable(panel_hook) else None
+            if panel:
+                drugs = list(panel)
+        # The rule engine keeps ONE treatment per scanned name, so a
+        # multi-protein series lists only its first protein.  Every protein
+        # variant the study carries is a treatment of the series.
         for variant in variants:
             if variant not in drugs:
                 drugs.append(variant)
         if drugs:
-            # Deterministic order (34554 flipped "pVV048, pVV024" vs
-            # "pVV024, pVV048" between runs because the panel came from a
-            # set): the comment is provenance, never run-order dependent.
-            comments.append(
-                {"name": "Treatments detected", "value": ", ".join(sorted(drugs))}
-            )
+            # Deterministic order: the comment is provenance, never
+            # run-order dependent.
+            comments.append({"name": "Treatments detected", "value": ", ".join(sorted(drugs))})
         if variants:
             comments.append(
                 {
                     "name": "Protein variants detected",
                     "value": ", ".join(variants),
                 }
-            )
-        comments.extend(self._eln_observation_comments(exp_meta))
-        return comments
-
-    @staticmethod
-    def _eln_observation_comments(
-        exp_meta: Dict[str, Any],
-    ) -> List[Dict[str, str]]:
-        """Return the qualitative ELN observations worth a study comment.
-
-        Group-7 defect S7 (120317): the record states that pre-cleaving the
-        protein for an hour *before* adding PEG made the sample aggregate even
-        more, and that the additive interacts with the phase separation.  That
-        observation is the result of the record, so it must travel with the
-        study instead of living only in the ELN XML.  A rerun at a lower
-        protein dose (122150: "the 40 and 20 uM was a lot … so try 4 uM") is
-        likewise documented as a comment, never as an extra arm.
-        """
-        eln = exp_meta.get("eln") or {}
-        text = " ".join(
-            [str(eln.get("title") or ""), str(eln.get("plain_text") or "")]
-        )
-        comments: List[Dict[str, str]] = []
-        if re.search(r"precleav", text, re.IGNORECASE):
-            observation = re.search(
-                r"[^.\n]*\b(?:aggregat\w*)[^.\n]*[.\n]", text, re.IGNORECASE
-            )
-            if observation:
-                comments.append(
-                    {
-                        "name": "Pre-cleavage observation",
-                        "value": observation.group(0).strip(),
-                    }
-                )
-        rerun = re.search(
-            r"[^.\n]*\bwas[ \t]+a[ \t]+lot\b[^.\n]*[.\n]"
-            r"|[^.\n]*\bso[ \t]+try[ \t]+\d+(?:[.,]\d+)?[ \t]*(?:uM|µM)[^.\n]*",
-            text,
-            re.IGNORECASE,
-        )
-        if rerun and re.search(r"(?:uM|µM)", rerun.group(0), re.IGNORECASE):
-            comments.append(
-                {"name": "Follow-up dose documented", "value": rerun.group(0).strip()}
             )
         return comments
 
@@ -1639,7 +1616,7 @@ class ISAJsonGenerator:
         return data if isinstance(data, dict) else None
 
     def _extract_eln_conditions(
-        self, eln: Dict[str, Any], exp_name: str
+        self, eln: Dict[str, Any], exp_name: str, semantics: Any = None
     ) -> Tuple[List[Dict[str, str]], Dict[str, Set[str]]]:
         """Turn the sidecar ``conditions[]`` into one factor combination each.
 
@@ -1647,40 +1624,38 @@ class ISAJsonGenerator:
         is run through the rule engine's ``scan_text`` rules and the well
         position is added as a ``well`` factor (so duplicate condition lines
         at different wells stay distinct).  A condition without any extracted
-        factor still yields ``{"well": <label>}`` — the sample seed contract
-        is one sample per condition line.
+        factor still yields ``{"well": <label>}``.
 
-        Before seeding, the INM post-pass (:meth:`_apply_condition_semantics`)
-        derives the agent doses an arm names without a number (``+ Eylea +
-        PPEP1 (dil. to VH)``), the per-arm VH dilution, and the control
-        typing (YFP specificity, PBS/DPBS buffer).  A VH-diluted counterpart
-        row then inherits its source arm's modifiers/controls
-        (:meth:`_inherit_vh_semantics`).
+        Profile semantics hook into this loop through
+        ``ElnSemantics.apply_combo`` (per-arm derivations),
+        ``ElnSemantics.prune_construct_treatments`` and
+        ``ElnSemantics.inherit_vh_semantics``.  With no profile they are
+        no-ops and the generic per-condition scaffolding is unchanged.
 
         Returns:
             ``(combinations, factor_values)`` in document order.
         """
+        if semantics is None:
+            semantics = get_profile().get_eln_semantics()
         conditions = eln.get("conditions") or []
         extractor = self._get_factor_rules_extractor()
         combos: List[Dict[str, str]] = []
         combo_texts: List[str] = []
         factor_values: Dict[str, Set[str]] = {}
-        doc_text = " ".join(
-            [str(eln.get("title") or ""), str(eln.get("plain_text") or "")]
-        )
-        control_formulations = self._eln_control_formulations(doc_text)
+        doc_text = " ".join([str(eln.get("title") or ""), str(eln.get("plain_text") or "")])
+        formulations_hook = getattr(semantics, "control_formulations", None)
+        control_formulations = formulations_hook(doc_text) if callable(formulations_hook) else []
+        prune_hook = getattr(semantics, "prune_construct_treatments", None)
+        apply_hook = getattr(semantics, "apply_combo", None)
         for condition in conditions:
             if not isinstance(condition, dict):
                 continue
             text = str(condition.get("text") or "").strip()
-            # Group-6 structured arms carry explicit ``factors`` that are the
-            # ground truth (defects S1-S6).  Re-deriving them from the text
-            # would re-collapse multi-agent doses (last-value-wins) and stamp
-            # a document stock dose on every arm, so the structured combo is
-            # used verbatim and the text extractor is skipped.
-            authoritative = (
-                bool(condition.get("authoritative"))
-                and isinstance(condition.get("factors"), dict)
+            # Structured arms carry explicit ``factors`` that are the ground
+            # truth: re-deriving them from the text would collapse multi-agent
+            # doses, so the structured combo is used verbatim.
+            authoritative = bool(condition.get("authoritative")) and isinstance(
+                condition.get("factors"), dict
             )
             condition_combos: List[Dict[str, str]] = []
             arm_excipients: List[str] = []
@@ -1695,7 +1670,8 @@ class ISAJsonGenerator:
                 if result is not None:
                     values, extracted = result
                     condition_combos = extracted or []
-                    self._prune_construct_treatments(values, condition_combos)
+                    if callable(prune_hook):
+                        prune_hook(values, condition_combos)
                     arm_excipients = sorted(values.get("excipient") or [])
                     for name, items in values.items():
                         factor_values.setdefault(name, set()).update(items)
@@ -1704,31 +1680,24 @@ class ISAJsonGenerator:
             # label it with a ``condition`` factor (never a fake well) so the
             # sample is documented without inventing a coordinate.
             unparsable = bool(condition.get("unparsable"))
-            # A single condition line can itself enumerate a dimension (e.g.
-            # "1%, 0.75% and 0.5%"; the engine then returns several combos).
-            # Emit one sample seed per combo, keeping the well label unique.
+            # A single condition line can itself enumerate a dimension (the
+            # engine then returns several combos); emit one sample seed per
+            # combo, keeping the well label unique.
             seed_combos = condition_combos or [{}]
             for sub_index, seed in enumerate(seed_combos):
                 combo = dict(seed)
-                # INM post-pass: per-arm derived doses / VH dilution / controls
-                # (Group-3 defects S5, S9).  Runs before the well label so the
-                # derived factor values flow into the declared value set.
-                if not authoritative:
-                    self._apply_condition_semantics(
-                        combo, text, doc_text, control_formulations
-                    )
-                    self._attach_arm_excipients(
-                        combo, arm_excipients, text, doc_text
-                    )
+                # Profile per-arm derivations (doses / dilution / controls)
+                # run before the well label so derived values flow into the
+                # declared value set.
+                if not authoritative and callable(apply_hook):
+                    apply_hook(combo, text, doc_text, control_formulations, arm_excipients)
                 for name, value in self._expand_combo_items(combo):
                     if name in ("well", "condition"):
                         continue
                     factor_values.setdefault(name, set()).add(str(value))
                 combo_texts.append(text)
                 if well:
-                    combo["well"] = (
-                        well if len(seed_combos) == 1 else f"{well}.{sub_index + 1}"
-                    )
+                    combo["well"] = well if len(seed_combos) == 1 else f"{well}.{sub_index + 1}"
                 elif unparsable:
                     label = str(condition.get("label") or "condition")
                     combo["condition"] = (
@@ -1739,52 +1708,16 @@ class ISAJsonGenerator:
                     # condition label still marks them as intentional samples
                     # (protected from the orphan-sample drop).
                     label = str(condition.get("label") or "condition")
-                    combo["well"] = (
-                        label if len(seed_combos) == 1 else f"{label}.{sub_index + 1}"
-                    )
+                    combo["well"] = label if len(seed_combos) == 1 else f"{label}.{sub_index + 1}"
                 if combo.get("well"):
                     factor_values.setdefault("well", set()).add(combo["well"])
                 if combo.get("condition"):
-                    factor_values.setdefault("condition", set()).add(
-                        combo["condition"]
-                    )
+                    factor_values.setdefault("condition", set()).add(combo["condition"])
                 combos.append(combo)
-        # A "diluted to VH" counterpart row inherits the modifier/control of
-        # the arm it dilutes (34554 H4 after G4, 36393 J8 after I8).
-        self._inherit_vh_semantics(combos, combo_texts)
+        inherit_hook = getattr(semantics, "inherit_vh_semantics", None)
+        if callable(inherit_hook):
+            inherit_hook(combos, combo_texts)
         return combos, factor_values
-
-    @staticmethod
-    def _prune_construct_treatments(
-        values: Dict[str, Set[str]], combos: List[Dict[str, str]]
-    ) -> None:
-        """Drop construct proteins that are only mentioned as a modifier.
-
-        "without MBP" / "wo PPEP1" extract both a ``modifier`` and a
-        ``treatment`` value; the construct is a *removed* component, not the
-        protein under study.  When the text names no other treatment, the
-        sample keeps the modifier (and its concentrations/excipients) but no
-        phantom MBP/PPEP1/YFP/ZZ treatment.
-        """
-        modifiers = {str(m) for m in (values.get("modifier") or set())}
-        banned = {
-            mod.split(" ", 1)[1].upper()
-            for mod in modifiers
-            if mod.startswith("ohne ") and " " in mod
-        }
-        if not banned:
-            return
-        remaining = {
-            t for t in (values.get("treatment") or set()) if str(t).upper() not in banned
-        }
-        if remaining:
-            values["treatment"] = remaining
-        else:
-            values.pop("treatment", None)
-        for combo in combos:
-            treatment = str(combo.get("treatment", ""))
-            if treatment and treatment.upper() in banned:
-                combo.pop("treatment", None)
 
     @staticmethod
     def _bare_protocol_name(proto_name: str) -> str:
@@ -1798,322 +1731,17 @@ class ISAJsonGenerator:
         """
         name = str(proto_name or "")
         while name.startswith("#protocol/"):
-            name = name[len("#protocol/"):]
+            name = name[len("#protocol/") :]
         return name
 
     @staticmethod
-    def _normalize_pvv_label(value: str) -> str:
-        """Return the canonical zero-padded construct label (``pVV19``→``pVV019``).
-
-        Defect S10: the folder name glues a construct to the following token
-        (``pVV019Eylea``), and the ``pVV\\d+`` treatment regex backtracks to
-        ``pVV01`` (the negative look-ahead only rejects a trailing letter, so
-        the last digit is dropped).  Any ``pVV`` value is re-rendered from its
-        digits (the truncated ``pVV01`` keeps its digits but a well-formed
-        ``pVV19`` is zero-padded).
-        """
-        known = {"6", "11", "18", "19", "21", "22", "23", "24", "46", "48"}
-        match = re.match(r"^pVV[ \t]*0*(\d{1,3})(?:[A-Za-z].*)?$", str(value), re.IGNORECASE)
-        if not match or match.group(1) not in known:
-            return str(value)
-        return f"pVV{int(match.group(1)):03d}"
-
-    @classmethod
-    def _normalize_pvv_treatments(cls, values: Dict[str, Set[str]]) -> None:
-        """Normalise every ``treatment`` value to the canonical pVV spelling."""
-        treatments = values.get("treatment")
-        if not treatments:
-            return
-        normalised: Set[str] = set()
-        for value in treatments:
-            text = str(value)
-            if text.lower().startswith("pvv"):
-                normalised.add(cls._normalize_pvv_label(text))
-            else:
-                normalised.add(text)
-        values["treatment"] = normalised
-
-    @staticmethod
-    def _strip_series_modifiers(
-        values: Dict[str, Set[str]], combos: List[Dict[str, Any]]
-    ) -> None:
-        """Drop Series metadata (``repeat v2`` / ``reproducibility``) from modifiers.
-
-        Defect S7: these are record-level ``Series`` comments, not per-sample
-        conditions.  Keeping them as modifiers made every sample of 117661 /
-        115076 carry a series tag.
-        """
-        pattern = re.compile(r"^repeat[ \t]+v\d+$|^reproducibility$", re.IGNORECASE)
-        modifiers = values.get("modifier")
-        if modifiers:
-            cleaned = {value for value in modifiers if not pattern.match(str(value))}
-            if cleaned:
-                values["modifier"] = cleaned
-            else:
-                values.pop("modifier", None)
-        for combo in combos:
-            modifier = combo.get("modifier")
-            if isinstance(modifier, str):
-                if pattern.match(modifier):
-                    combo.pop("modifier", None)
-            elif isinstance(modifier, (list, tuple, set)):
-                remaining = [str(item) for item in modifier if not pattern.match(str(item))]
-                if remaining:
-                    combo["modifier"] = remaining[0] if len(remaining) == 1 else remaining
-                else:
-                    combo.pop("modifier", None)
-
-    @staticmethod
-    def _eln_record_absence_modifiers(eln: Dict[str, Any]) -> List[str]:
-        """Return record-wide ``ohne <component>`` absence modifiers.
-
-        Defect S5: ``… S5.3 without BSA`` (117905) and ``… as well as without
-        BSA`` (115076) state an absence for the *whole* record, but the arms
-        also carry a ±PPEP1 sign modifier, which suppresses the document-level
-        modifier merge.  Only components that are never part of a ± axis are
-        returned (BSA here), so a ``with and without PPEP1`` axis stays an
-        axis.
-        """
-        text = " ".join(
-            [str(eln.get("title") or ""), str(eln.get("plain_text") or "")]
-        )
-        modifiers: List[str] = []
-        if re.search(
-            r"without\s+(?:addition\s+of\s+)?BSA(?![A-Za-z])", text, re.IGNORECASE
-        ) and not re.search(
-            r"with\s+(?:and|or)\s+without\s+BSA", text, re.IGNORECASE
-        ):
-            modifiers.append("ohne BSA")
-        return modifiers
-
-    #: Agent-to-protein working-dose ratios stated by the INM ELN prose
-    #: ("1 uM per 20 uM protein", "1 ul Eylea (16 uM in final solution)" at
-    #: 20 uM protein).  Used only for arms that *name* the agent without a
-    #: number; never applied to ``ohne PPEP1`` or agent-omitting arms.
-    _INM_AGENT_RATIOS = {"eylea_concentration": 0.8, "ppep1_concentration": 0.05}
-
-    @staticmethod
-    def _format_dose(value: float) -> str:
-        """Format a derived molar dose the way the rule engine emits it."""
-        text = f"{value:.4f}".rstrip("0").rstrip(".")
-        return f"{text}um"
-
-    @staticmethod
-    def _numeric_protein_concentration(combo: Dict[str, str]) -> Optional[float]:
-        """Return the numerical protein concentration of *combo*, if any."""
-        raw = str(combo.get("protein_concentration") or "").strip()
-        match = re.search(r"(\d+(?:[.,]\d+)?)", raw)
-        if not match:
-            return None
-        try:
-            return float(match.group(1).replace(",", "."))
-        except ValueError:  # pragma: no cover - defensive
-            return None
-
-    @staticmethod
-    def _add_combo_modifier(combo: Dict[str, Any], value: str) -> None:
-        """Add *value* to a combo's modifiers (string or list, deduplicated)."""
-        existing = combo.get("modifier")
-        if isinstance(existing, str) and existing:
-            values = [existing]
-        elif isinstance(existing, (list, tuple, set)):
-            values = [str(item) for item in existing]
-        else:
-            values = []
-        if value not in values:
-            values.append(value)
-        if values:
-            combo["modifier"] = values[0] if len(values) == 1 else values
-
-    @staticmethod
-    def _drop_combo_treatment(combo: Dict[str, Any], label: str) -> None:
-        """Drop *label* from a combo's treatment values (agent, not protein)."""
-        treatment = combo.get("treatment")
-        if not treatment:
-            return
-        if isinstance(treatment, (list, tuple, set)):
-            remaining = [str(item) for item in treatment if str(item).lower() != label.lower()]
-            if not remaining:
-                combo.pop("treatment", None)
-            elif len(remaining) == 1:
-                combo["treatment"] = remaining[0]
-            else:
-                combo["treatment"] = remaining
-        elif str(treatment).lower() == label.lower():
-            combo.pop("treatment", None)
-
-    def _apply_condition_semantics(
-        self,
-        combo: Dict[str, str],
-        text: str,
-        doc_text: str,
-        control_formulations: Optional[List[Dict[str, str]]] = None,
-    ) -> None:
-        """Apply the INM per-arm derivations to *combo* (in place).
-
-        * An arm that names ``Eylea`` / ``PPEP1`` without a number inherits the
-          document's stated working ratio (0.8 x protein for Eylea, 0.05 x
-          protein for PPEP1).  Never applied to ``ohne PPEP1`` arms or to arms
-          that do not name the agent (Group-3 defect S5: the VH arms of
-          30109/33152 lost Eylea/PPEP1).
-        * A ``dil. to VH`` / ``diluted to VH`` arm is the 1:1 VH-buffer
-          dilution unless the arm states its own ratio (``dil 1:N``); the
-          document-level ``1:1`` stamp is gone (S5).
-        * Control typing: a YFP arm without PPEP1 is a negative/specificity
-          control, a protein-free PBS/DPBS arm is the buffer control, and a
-          prose-declared ``<excipient> + <protein> without PPEP1 - as a
-          control`` formulation types the matching arm (S9).
-        """
-        low = (text or "").lower()
-        modifier_low = str(combo.get("modifier") or "").lower()
-        no_ppep1_arm = bool(
-            re.search(r"\bno[ \t]+ppep1|without[ \t]+(?:addition[ \t]+of[ \t]+)?ppep1", low)
-        ) or "ohne ppep1" in modifier_low
-
-        # Group-5 presence markers: the arm text generated by the archive
-        # branches states ``PPEP1 present`` / ``Eylea absent`` instead of a
-        # dose when the narrative supplies none (87241/37251/38317/44622/
-        # 89436).  Presence is a modifier, never a synthesised concentration.
-        eylea_present_arm = bool(re.search(r"eylea[ \t]+present", low))
-        # A ``+ PPEP1`` arm (never the ``+- PPEP1`` / ``- PPEP1`` forms) states
-        # PPEP1 presence.  Defect S4: the positive arm of a ±PPEP1 axis used to
-        # carry no marker at all, so it was indistinguishable from a record
-        # that never mentions PPEP1.
-        ppep1_present_arm = bool(re.search(r"ppep1[ \t]+present", low))
-        ppep1_plus_arm = bool(re.search(r"(?<![-–+])\+[ \t]*ppep1(?![a-z])", low))
-        eylea_absent_arm = bool(
-            re.search(r"eylea[ \t]+absent", low)
-            or re.search(r"eylea[^.;\n]{0,30}not[ \t]+add", low)
-            or re.search(r"\bno[ \t]+eylea\b", low)
-            or "ohne eylea" in modifier_low
-        )
-        ppep1_absent_arm = no_ppep1_arm or bool(
-            re.search(r"ppep1[ \t]+absent", low)
-            or re.search(r"not[ \t]+(?:to[ \t]+)?add[^.;\n]{0,15}ppep1", low)
-        )
-        for marker, value in (
-            (eylea_present_arm, "Eylea present"),
-            (ppep1_present_arm, "PPEP1 present"),
-            (eylea_absent_arm, "ohne Eylea"),
-            (ppep1_absent_arm, "ohne PPEP1"),
-        ):
-            if marker:
-                self._add_combo_modifier(combo, value)
-        if eylea_present_arm or eylea_absent_arm:
-            self._drop_combo_treatment(combo, "Eylea")
-            # The marker token itself can satisfy the "N uM Eylea" dose rule
-            # (the protein dose sits right before the word "Eylea").  Only an
-            # explicit agent dose in the same arm survives the marker.
-            if not re.search(
-                r"(?:\d+(?:[.,]\d+)?[ \t]*(?:uM|mM)[ \t]*(?:eylea|aflibercept))"
-                r"|(?:(?:eylea|aflibercept)[ \t]*\d+(?:[.,]\d+)?[ \t]*(?:uM|mM))",
-                low,
-            ):
-                combo.pop("eylea_concentration", None)
-        if ppep1_present_arm or ppep1_absent_arm:
-            self._drop_combo_treatment(combo, "PPEP1")
-            if not re.search(
-                r"(?:\d+(?:[.,]\d+)?[ \t]*(?:uM|mM)[ \t]*ppep1)"
-                r"|(?:ppep1[ \t]*\d+(?:[.,]\d+)?[ \t]*(?:uM|mM))",
-                low,
-            ):
-                combo.pop("ppep1_concentration", None)
-
-        # Agent-ratio synthesis is restricted to arms that merely *name* the
-        # agent and whose narrative supports a working ratio (Group-3 S5).
-        # An explicit presence/absence marker means the record never stated a
-        # per-arm dose, so no concentration is invented (Group-5 B8).
-        protein = self._numeric_protein_concentration(combo)
-        if protein is not None:
-            if (
-                "eylea" in low
-                and "eylea_concentration" not in combo
-                and not eylea_present_arm
-                and not eylea_absent_arm
-            ):
-                combo["eylea_concentration"] = self._format_dose(
-                    protein * self._INM_AGENT_RATIOS["eylea_concentration"]
-                )
-            if (
-                "ppep1" in low
-                and "ppep1_concentration" not in combo
-                and not ppep1_absent_arm
-                and not ppep1_present_arm
-            ):
-                combo["ppep1_concentration"] = self._format_dose(
-                    protein * self._INM_AGENT_RATIOS["ppep1_concentration"]
-                )
-        # Defect S4: a ``+ PPEP1`` arm that states no dose and has no working
-        # ratio to derive one carries the positive presence marker (the
-        # negative ``- PPEP1`` arm already carries ``ohne PPEP1``).
-        if (
-            ppep1_plus_arm
-            and "ppep1_concentration" not in combo
-            and not ppep1_absent_arm
-        ):
-            self._add_combo_modifier(combo, "PPEP1 present")
-
-        if "dilution_ratio" not in combo:
-            ratio = self._condition_dilution(text, doc_text)
-            if ratio:
-                combo["dilution_ratio"] = ratio
-
-        if "control_type" not in combo:
-            # A YFP arm of a *stated* PPEP1-free record is the LLPS
-            # specificity/negative control.  The literal phrase (not the
-            # modifier alone) keeps this from typing proteins that merely
-            # happen to sit in a "wo PPEP1" record (82064).
-            if "yfp" in low and re.search(
-                r"without[ \t]+(?:addition[ \t]+of[ \t]+)?ppep1", low
-            ):
-                combo["control_type"] = "negative control"
-            elif not combo.get("treatment") and re.search(
-                r"(?<![a-z])(?:pbs|dpbs)(?![a-z])", low
-            ):
-                combo["control_type"] = "buffer control"
-
-        for formulation in control_formulations or []:
-            protein_label = formulation.get("protein", "")
-            if protein_label and str(combo.get("treatment", "")) != protein_label:
-                continue
-            excipient = formulation.get("excipient", "")
-            if excipient and excipient.lower() not in str(
-                combo.get("excipient", "")
-            ).lower():
-                continue
-            combo.setdefault("modifier", "ohne PPEP1")
-            combo["control_type"] = "negative control"
-
-    @staticmethod
-    def _condition_dilution(text: str, doc_text: str) -> str:
-        """Return the per-arm VH dilution ratio (``""`` when not a VH arm).
-
-        Only an explicit ``N:M`` token or a ``dil. to VH`` / ``diluted to
-        VH`` phrase counts (Group-3 defect S5: the document-level 1:1 must
-        never be stamped on arms that are not VH dilutions).
-        """
-        explicit = re.search(r"(?<!\d)(\d+)[ \t]*:[ \t]*(\d+)(?!\d)", text or "")
-        if explicit:
-            return f"{explicit.group(1)}:{explicit.group(2)}"
-        if re.search(
-            r"dil(?:\.|uted|ution)?[^.;\n]{0,20}?to[ \t]+VH\b",
-            text or "",
-            re.IGNORECASE,
-        ):
-            # The record dilutes its VH arms 1:1 unless the arm says otherwise.
-            return "1:1"
-        return ""
-
-    @staticmethod
     def _expand_combo_items(combo: Dict[str, Any]):
-        """Yield ``(factor, value)`` pairs, expanding arm excipient extras.
+        """Yield ``(factor, value)`` pairs, expanding multi-valued combos.
 
-        A VH-dilution arm names both its formulation excipient and the VH
-        buffer; the single ``excipient`` combo key holds the primary value and
-        ``_excipient_extra`` the rest (Group-3 defects S3/S10).  A combo value
-        may be a list (Group-5: one arm can carry several presence/absence
-        modifiers, ``["Eylea present", "ohne PPEP1"]``), which expands to one
-        ``(factor, value)`` pair per member.
+        A profile may put extra excipient values in ``_excipient_extra`` (the
+        single ``excipient`` combo key holds the primary value).  A combo value
+        may also be a list (one arm can carry several presence/absence
+        modifiers), which expands to one ``(factor, value)`` pair per member.
         """
         for name, value in combo.items():
             if name == "_excipient_extra":
@@ -2128,116 +1756,8 @@ class ISAJsonGenerator:
             if value and value != combo.get("excipient"):
                 yield "excipient", value
 
-    def _attach_arm_excipients(
-        self,
-        combo: Dict[str, str],
-        arm_excipients: List[str],
-        text: str,
-        doc_text: str,
-    ) -> None:
-        """Attach every excipient named by *arm* (primary + extras).
-
-        The rule engine collects all excipient tokens of a condition in
-        ``values["excipient"]``; the combo itself keeps only the last match.
-        The remaining values move to ``_excipient_extra`` so a genuine
-        two-excipient arm survives as separate factor values instead of
-        silently collapsing to one.
-
-        Group-3/4 defects S9/S11:
-
-        * the dilution buffer (``VH buffer`` / ``DPBS`` / ``Tris`` / ``ALCON
-          BSS``) is a **diluent**, not an excipient, so it is never attached
-          here — the dilution stays a ``dilution_ratio`` and the buffer is a
-          ``Diluent:`` study comment (39978, 80637, 87111, 89039, 79633);
-        * an additive-free control arm (``Samples without addition of
-          additives``, 79633 / ``Variant without methylcellulose …``, 81048)
-          carries no excipient at all and is typed as a negative control.
-        """
-        if self._eln_additive_free(text or ""):
-            combo.pop("excipient", None)
-            combo.pop("_excipient_extra", None)
-            combo.pop("excipient_concentration", None)
-            combo.setdefault("control_type", "negative control")
-            return
-        ordered: List[str] = []
-        primary = str(combo.get("excipient") or "")
-        if primary:
-            ordered.append(primary)
-        for value in arm_excipients:
-            if value and value not in ordered:
-                ordered.append(value)
-        if not ordered:
-            return
-        combo["excipient"] = ordered[0]
-        if len(ordered) > 1:
-            combo["_excipient_extra"] = ordered[1:]
-
-    @staticmethod
-    def _inherit_vh_semantics(
-        combos: List[Dict[str, str]], texts: List[str]
-    ) -> None:
-        """Copy a source arm's modifiers/controls onto its VH-diluted row."""
-        for index in range(1, len(combos)):
-            text = texts[index] if index < len(texts) else ""
-            if not re.search(
-                r"dil(?:\.|uted|ution)?[^.;\n]{0,20}?to[ \t]+VH\b",
-                text or "",
-                re.IGNORECASE,
-            ):
-                continue
-            previous = combos[index - 1]
-            current = combos[index]
-            if str(previous.get("treatment", "")) != str(
-                current.get("treatment", "")
-            ):
-                continue
-            for key in ("modifier", "control_type"):
-                if previous.get(key) and not current.get(key):
-                    current[key] = previous[key]
-
-    @staticmethod
-    def _eln_control_formulations(text: str) -> List[Dict[str, str]]:
-        """Return prose-declared control formulations.
-
-        Recognises ``Addition of 10% glycerol to pVV024 without addition of
-        PPEP1 - as a control`` (34554 G4/H4): the named protein + excipient
-        combination is a PPEP1-free negative control.  Only sentences that
-        pair a protein, an excipient, a "without PPEP1" clause and a
-        "control" statement qualify.
-        """
-        formulations: List[Dict[str, str]] = []
-        for sentence in re.split(r"(?<=[.;])\s+|\n+", text or ""):
-            if not re.search(
-                r"without[ \t]+(?:addition[ \t]+of[ \t]+)?PPEP1",
-                sentence,
-                re.IGNORECASE,
-            ):
-                continue
-            if "control" not in sentence.lower():
-                continue
-            protein_match = re.search(
-                r"(?<![A-Za-z])pVV[ \t]*0*(\d{1,3})(?![0-9])", sentence
-            )
-            if not protein_match:
-                continue
-            excipient_match = re.search(
-                r"(?<![A-Za-z])(glycerol|[Gg]ly|PEG|HPMC|MHPC|[Hh]ypromellose)"
-                r"(?![A-Za-z])",
-                sentence,
-            )
-            formulation = {
-                "protein": f"pVV{int(protein_match.group(1)):03d}",
-                "excipient": (
-                    excipient_match.group(1).lower() if excipient_match else ""
-                ),
-                "control_type": "negative control",
-            }
-            if formulation not in formulations:
-                formulations.append(formulation)
-        return formulations
-
     def _extract_eln_text_factors(
-        self, eln: Dict[str, Any], exp_name: str
+        self, eln: Dict[str, Any], exp_name: str, semantics: Any = None
     ) -> Tuple[Dict[str, Set[str]], List[Dict[str, str]]]:
         """Extract document-level factors from an ELN title + prose.
 
@@ -2246,6 +1766,8 @@ class ISAJsonGenerator:
         fallback sample still carries the protein variant, excipients and
         modifier instead of collapsing to a generic folder-name treatment.
         """
+        if semantics is None:
+            semantics = get_profile().get_eln_semantics()
         extractor = self._get_factor_rules_extractor()
         if extractor is None:
             return {}, []
@@ -2266,7 +1788,9 @@ class ISAJsonGenerator:
             return {}, []
         values, combos = result
         combos = combos or []
-        self._prune_construct_treatments(values, combos)
+        prune_hook = getattr(semantics, "prune_construct_treatments", None)
+        if callable(prune_hook):
+            prune_hook(values, combos)
         return values, combos
 
     def _eln_assay_keys(self, eln: Dict[str, Any]) -> List[str]:
@@ -2293,9 +1817,7 @@ class ISAJsonGenerator:
                 keyword = str(keyword).strip().lower()
                 if len(keyword) < 3:
                     continue
-                if re.search(
-                    r"(?<![a-z0-9])" + re.escape(keyword) + r"(?![a-z0-9])", text
-                ):
+                if re.search(r"(?<![a-z0-9])" + re.escape(keyword) + r"(?![a-z0-9])", text):
                     if key not in keys:
                         keys.append(key)
                     break
@@ -2306,7 +1828,7 @@ class ISAJsonGenerator:
 
         ``plain_text`` contains the attachment names as standalone lines;
         scanning them as prose invents process steps from file names
-        (``purified_pVV019_...``) and assays from words like "Microscopy of …"
+        (``purified_sample_...``) and assays from words like "Microscopy of …"
         that are only the attachment title (defect S5/S13).
         """
         text = str(eln.get("plain_text") or "")
@@ -2327,473 +1849,6 @@ class ISAJsonGenerator:
             lines.append(stripped)
         return "\n".join(lines)
 
-    #: Agent-adjacent dose patterns.  Group-4 defect S5: the old test
-    #: attributed *any* µM number on a line naming the agent, so the
-    #: condition sentence "20 uM was measured in presence of PPEP1, Eylea and
-    #: Hypromellose …" made the ``Eylea 40 mg/ml = 348 uM`` reagent-table
-    #: stock look like a real per-sample dose (89039/88702 stamped 348 µM).
-    #: Only a dose written NEXT TO the agent counts, and a stock declaration
-    #: is one written as ``<agent> <N> mg/ml = <M> uM``.
-    _AGENT_DOSE_PATTERNS = {
-        "eylea": re.compile(
-            r"(?:eylea|aflibercept)[ \t]*"
-            r"(?:(\d+(?:[.,]\d+)?)[ \t]*mg/ml[ \t]*=?[ \t]*)?"
-            r"(\d+(?:[.,]\d+)?)[ \t]*(?:uM|µM|mM)",
-            re.IGNORECASE,
-        ),
-        "ppep1": re.compile(
-            r"ppep1(?:[ \t]+concentration)?[ \t]*(?:was|is|of|=|:)?[ \t]*"
-            r"(?:(\d+(?:[.,]\d+)?)[ \t]*mg/ml[ \t]*=?[ \t]*)?"
-            r"(\d+(?:[.,]\d+)?)[ \t]*(?:uM|µM|mM)",
-            re.IGNORECASE,
-        ),
-    }
-
-    @classmethod
-    def _eln_stock_only_agents(cls, text: str) -> Set[str]:
-        """Return the agents whose every adjacent dose is a stock declaration.
-
-        The INM records repeat a boilerplate reagent table (``Eylea 40 mg/ml =
-        348 uM`` / ``PPEP1 1.5 mg/ml = 62 uM``) in nearly every document.  A
-        document-level merge of such a value stamps the stock on every sample
-        (Group-3 defect S2, 36937/81930/82064).  An agent is "stock only"
-        when every dose **written next to it** is a ``N mg/ml`` stock line; a
-        final-concentration statement (``final PPEP1 concentration was 13
-        uM``) keeps the agent mergeable.
-        """
-        agents: Set[str] = set()
-        for agent, pattern in cls._AGENT_DOSE_PATTERNS.items():
-            matches = list(pattern.finditer(text or ""))
-            if not matches:
-                continue
-            if all(match.group(1) for match in matches):
-                agents.add(agent)
-        return agents
-
-    @staticmethod
-    def _eln_eylea_present(text: str) -> bool:
-        """Whether the record states Eylea/aflibercept is present in the mix.
-
-        Used with :meth:`_eln_stock_only_agents`: when the record says
-        "measured in presence of PPEP1, Eylea and Hypromellose" but never
-        states a per-sample Eylea dose, the documented 0.8 × protein working
-        ratio applies (Group-4 defect S5: 20 µM protein → 16 µM Eylea, never
-        the 348 µM stock).
-        """
-        return bool(
-            re.search(
-                r"(?:presence[ \t]+of|mixed[ \t]+with|separated[ \t]+with|"
-                r"together[ \t]+with|\bwith\b)[^.;\n]{0,40}?"
-                r"(?:eylea|aflibercept)(?![A-Za-z])",
-                text or "",
-                re.IGNORECASE,
-            )
-        )
-
-    @staticmethod
-    def _eln_global_incubation(eln: Dict[str, Any]) -> Dict[str, str]:
-        """Return a record-level incubation (``Everything 1 hour 37 °C``).
-
-        Only an explicit "everything/all … <time> … <temp> °C" phrase is
-        treated as a global incubation (25404), plus the two INM protocol
-        summaries that state the same facts unambiguously:
-
-        * ``Summarize 20 ul - 37 °C/ 1 hour`` (29734),
-        * ``After an hour at 37 °C …`` (39978).
-
-        Growth-before-expression conditions ("grew for 5 hours … 18 °C",
-        "Expression continued for 20 hours") are NOT incubations and must not
-        be attached to samples.
-        """
-        text = " ".join(
-            [str(eln.get("title") or ""), str(eln.get("plain_text") or "")]
-        )
-        match = re.search(
-            r"(?:everything|all(?:\s+of\s+them)?|alle)\s+"
-            r"(?:incubat\w*\s+)?(\d+(?:[.,]\d+)?)\s*"
-            r"(hours?|h|std|min(?:utes?)?)\s+"
-            r"(?:at\s+)?(\d+(?:[.,]\d+)?)\s*(?:°|º|˚|�|o)?\s*C(?![A-Za-z])",
-            text,
-            re.IGNORECASE,
-        )
-        if match:
-            minutes = match.group(2).lower().startswith(("min",))
-            time_value = match.group(1).replace(",", ".")
-            return {
-                "incubation_time": f"{time_value}min" if minutes else f"{time_value}h",
-                "incubation_temperature": f"{match.group(3).replace(',', '.')}°C",
-            }
-        # "37 °C / 1 hour" protocol-summary form.
-        slash = re.search(
-            r"(\d+(?:[.,]\d+)?)\s*(?:°|º|˚|�)?\s*C\s*/\s*"
-            r"(\d+(?:[.,]\d+)?)\s*(hours?|h|min(?:utes?)?)\b",
-            text,
-            re.IGNORECASE,
-        )
-        if slash:
-            minutes = slash.group(3).lower().startswith("min")
-            time_value = slash.group(2).replace(",", ".")
-            return {
-                "incubation_time": (
-                    f"{time_value}min" if minutes else f"{time_value}h"
-                ),
-                "incubation_temperature": f"{slash.group(1).replace(',', '.')}°C",
-            }
-        # "After an hour at 37 °C" form.  The prefix must be "after" or an
-        # incubat* verb: "grew for 5 hours at 18 °C" is a growth step and must
-        # not become a sample incubation (Group-1/2 regression guard).
-        phrase = re.search(
-            r"(?:after|incubat\w*)[ \t]+"
-            r"(?:an?|one|\d+(?:[.,]\d+)?)[ \t]*"
-            r"(hours?|h|min(?:utes?)?)[ \t]+at[ \t]+"
-            r"(\d+(?:[.,]\d+)?)\s*(?:°|º|˚|�)?\s*C(?![A-Za-z])",
-            text,
-            re.IGNORECASE,
-        )
-        if phrase:
-            unit = phrase.group(1).lower()
-            minutes = unit.startswith("min")
-            hours_match = re.search(
-                r"(?:an?|one|\d+(?:[.,]\d+)?)", phrase.group(0), re.IGNORECASE
-            )
-            raw = hours_match.group(0).lower() if hours_match else "1"
-            count = {"a": "1", "an": "1", "one": "1"}.get(raw, raw.replace(",", "."))
-            return {
-                "incubation_time": f"{count}min" if minutes else f"{count}h",
-                "incubation_temperature": f"{phrase.group(2).replace(',', '.')}°C",
-            }
-        # "37°C, 1 hour incubation." (120155/120317/120376): the temperature
-        # comes first, separated from the duration by a comma.  Group-7
-        # defect S6.  Only a body-temperature/above incubation (>=30 °C) is
-        # read here, so a storage step ("4 °C, 30 min") or a growth step
-        # ("18 °C, 5 hours") never becomes the sample incubation.
-        comma = re.search(
-            r"(\d+(?:[.,]\d+)?)\s*(?:°|º|˚|�)?\s*C\s*[,;/]\s*"
-            r"(\d+(?:[.,]\d+)?)\s*(hours?|h|std|min(?:utes?)?)(?![A-Za-z])",
-            text,
-            re.IGNORECASE,
-        )
-        if comma and 30 <= float(comma.group(1).replace(",", ".")) <= 42:
-            minutes = comma.group(3).lower().startswith("min")
-            time_value = comma.group(2).replace(",", ".")
-            return {
-                "incubation_time": (
-                    f"{time_value}min" if minutes else f"{time_value}h"
-                ),
-                "incubation_temperature": f"{comma.group(1).replace(',', '.')}°C",
-            }
-        # Time-first form ("60 minutes at 37°C", 122150): the duration before
-        # the temperature.  A "for"-led duration (``grew for 5 hours at
-        # 18 °C``) is a growth step and stays excluded; only an explicit
-        # body-temperature incubation (>=30 °C) is read.
-        time_first = re.search(
-            r"(?<!for[ \t])(\d+(?:[.,]\d+)?)[ \t]*(minutes?|min|hours?|h|std)"
-            r"[ \t]+at[ \t]+(\d+(?:[.,]\d+)?)\s*(?:°|º|˚|�)?\s*C(?![A-Za-z])",
-            text,
-            re.IGNORECASE,
-        )
-        if time_first and 30 <= float(time_first.group(3).replace(",", ".")) <= 42:
-            minutes = time_first.group(2).lower().startswith("min")
-            value = time_first.group(1).replace(",", ".")
-            return {
-                "incubation_time": f"{value}min" if minutes else f"{value}h",
-                "incubation_temperature": f"{time_first.group(3).replace(',', '.')}°C",
-            }
-        # "Leave it at RT for 15 minutes" / "kept at room temperature for 1h"
-        # (112905's RT/15 min incubation, 113338's RT/1h).  A room-temperature
-        # incubation has no ``<N> °C`` token, so the numeric patterns above
-        # never see it.
-        room = re.search(
-            r"(?:at|kept[ \t]+at)[ \t]+(?:RT|room[ \t]+temperature)"
-            r"[^.;\n]{0,30}?(?:for[ \t]+)?(\d+(?:[.,]\d+)?)[ \t]*"
-            r"(min(?:utes?)?|h|hours?)(?![A-Za-z])",
-            text,
-            re.IGNORECASE,
-        )
-        if room:
-            minutes = room.group(2).lower().startswith("min")
-            value = room.group(1).replace(",", ".")
-            return {
-                "incubation_time": f"{value}min" if minutes else f"{value}h",
-                "incubation_temperature": "RT",
-            }
-        return {}
-
-    @staticmethod
-    def _eln_document_controls(eln: Dict[str, Any]) -> List[Tuple[str, str]]:
-        """Return document-level ``(control_type, protein)`` pairs.
-
-        Some records label the control only in the prose ("Positive controll
-        pVV024 lysis buffer …", 25404); the matching protein's samples are
-        then typed as positive/negative controls.  Per-well ``C +``/``C −``
-        lines are handled by the rule engine instead.
-        """
-        text = str(eln.get("plain_text") or "")
-        controls: List[Tuple[str, str]] = []
-        for match in re.finditer(
-            r"(positive|negative)\s+control\w*\s+(pVV\s*0*(\d{1,3}))",
-            text,
-            re.IGNORECASE,
-        ):
-            control_type = f"{match.group(1).lower()} control"
-            protein = f"pVV{int(match.group(3)):03d}"
-            pair = (control_type, protein)
-            if pair not in controls:
-                controls.append(pair)
-        return controls
-
-    @staticmethod
-    def _eln_is_lysate(exp_meta: Dict[str, Any]) -> bool:
-        """Whether an ELN record describes an E. coli lysate/expression run.
-
-        Gates the ``Source_E_coli_BL21(DE3)_lysate`` naming (Group-2 defect
-        11).  Non-ELN records (inv_ukf/glue) never reach this path, so their
-        source output is unchanged.
-        """
-        eln = exp_meta.get("eln") or {}
-        if not eln:
-            return False
-        text = " ".join(
-            [str(eln.get("title") or ""), str(eln.get("plain_text") or "")]
-        ).lower()
-        return bool(
-            re.search(
-                r"bl21|e\.\s*coli|escherichia|lysate|lysis|lysozyme|"
-                r"transformed|transformation|expression",
-                text,
-            )
-        )
-
-    @staticmethod
-    def _eln_source_kind(exp_meta: Dict[str, Any]) -> str:
-        """Return the deterministic INM source kind for an ELN record.
-
-        Group-4 defect S12: the recombinant pVV proteins are expressed in
-        *E. coli* BL21(DE3), yet 7 of the 8 Group-4 records declared
-        ``Homo sapiens`` (the generic default) while 112734 alone declared
-        *E. coli* — neither reproducible from the text.  The policy is:
-
-        * a record that documents lysis / expression / transformation work is
-          an ``"lysate"`` record;
-        * any other record whose treatment is a pVV construct is a
-          ``"recombinant"`` protein record (same expression host, no lysis
-          claim).
-
-        Returns ``""`` for a non-ELN record (inv_ukf/glue output unchanged).
-        """
-        eln = exp_meta.get("eln") or {}
-        if not eln:
-            return ""
-        if ISAJsonGenerator._eln_is_lysate(exp_meta):
-            return "lysate"
-        treatments = (exp_meta.get("factor_values") or {}).get("treatment") or []
-        if any(str(item).lower().startswith("pvv") for item in treatments):
-            return "recombinant"
-        text = " ".join(
-            [str(eln.get("title") or ""), str(eln.get("plain_text") or "")[:4000]]
-        )
-        if re.search(r"(?<![A-Za-z])pVV[ \t]*0*\d{1,3}(?![0-9])", text):
-            return "recombinant"
-        return ""
-
-    @staticmethod
-    def _eln_construct_fallback(exp_meta: Dict[str, Any]) -> str:
-        """Return the construct named by the record prose (``"pVV019"``).
-
-        Group-5 B12: when no ``treatment`` factor survived (e.g. a prose arm
-        whose protein was pruned as a removed component) but the record
-        clearly names a construct, the source construct must be that
-        construct, never ``"unassigned construct"``.
-        """
-        eln = exp_meta.get("eln") or {}
-        text = " ".join(
-            [
-                str(eln.get("title") or ""),
-                str(eln.get("plain_text") or "")[:4000],
-            ]
-        )
-        match = re.search(
-            r"(?<![A-Za-z])pVV[ \t]*0*(\d{1,3})(?![0-9])", text
-        )
-        if match:
-            return f"pVV{int(match.group(1)):03d}"
-        # Results-only records (27515) name the construct panel as a
-        # zero-padded range ("018-060") plus the co-formulated antibody
-        # ("aflibercept" / "Eylea").  A results note is still *about* those
-        # constructs, so the source must never say "unassigned construct".
-        # The leading zero disambiguates a construct range ("018-060") from
-        # dates ("2025-10-07") and ordinary prose ranges ("40-53").
-        range_match = re.search(
-            r"(?<![A-Za-z0-9])0(\d{2})[ \t]*[-\u2013][ \t]*0(\d{2})(?![0-9])",
-            text,
-        )
-        if range_match:
-            construct = "pVV%03d\u2013pVV%03d" % (
-                int(range_match.group(1)),
-                int(range_match.group(2)),
-            )
-            if re.search(r"aflibercept|eylea", text, re.IGNORECASE):
-                construct += " + Aflibercept"
-            return construct
-        return ""
-
-    @staticmethod
-    def _eln_document_protein_dose(eln: Dict[str, Any]) -> str:
-        """Return the record-level working protein dose as ``"20um"``.
-
-        Group-4 defect S4: the protein concentration is the primary axis of
-        88771/81048/79633/87111 but never reached ``factorValues``.  These
-        records state one working dose (title ``Purified 20uM 019``, prose
-        ``20 uM pVV019`` / ``20 uM was measured`` / ``Protein (20 uM)``); a
-        per-arm series overrides it because the merge skips a key the arm
-        already carries.
-        """
-        title = str(eln.get("title") or "")
-        text = str(eln.get("plain_text") or "")
-        patterns = (
-            (title, r"(\d+(?:[.,]\d+)?)[ \t]*(?:uM|µM)"),
-            (text, r"(?<![A-Za-z])pVV[ \t]*0*\d{1,3}[ \t]*"
-                   r"(\d+(?:[.,]\d+)?)[ \t]*(?:uM|µM)"),
-            (text, r"(\d+(?:[.,]\d+)?)[ \t]*(?:uM|µM)[ \t]*"
-                   r"(?<![A-Za-z])pVV[ \t]*0*\d{1,3}"),
-            (text, r"(\d+(?:[.,]\d+)?)[ \t]*(?:uM|µM)[ \t]+(?:was|is)[ \t]+"
-                   r"(?:measured|detected)"),
-            (text, r"Protein[ \t]*\([ \t]*(\d+(?:[.,]\d+)?)[ \t]*(?:uM|µM)"),
-        )
-        for source, pattern in patterns:
-            match = re.search(pattern, source or "", re.IGNORECASE)
-            if match:
-                value = match.group(1).replace(",", ".")
-                return f"{value}um"
-        return ""
-
-    @staticmethod
-    def _eln_additive_free(text: str) -> bool:
-        """Whether *text* declares an additive-free / excipient-less control.
-
-        Group-4 defect S11: 79633's ``Samples without addition of additives
-        were also analyzed`` and 81048's ``Variant without methylcellulose and
-        without PPEP1 was also determined`` are controls that were being
-        dropped (the only arm of the record that carried no excipient).
-        """
-        return bool(
-            re.search(
-                r"without[ \t]+addition[ \t]+of[ \t]+additives|"
-                r"without[ \t]+additives?|no[ \t]+additives?|"
-                r"without[ \t]+(?:addition[ \t]+of[ \t]+)?(?:methylcellulose|"
-                r"hypromellose|HPMC|MHPC|PEG|HA|hyaluronic[ \t]+acid)(?![A-Za-z])",
-                text or "",
-                re.IGNORECASE,
-            )
-        )
-
-    @staticmethod
-    def _eln_excipient_grades(text: str) -> Dict[str, str]:
-        """Return ``{canonical excipient: grade}`` named by the record.
-
-        Group-4 defect S10: ``hypromellose (Merck)`` (87111/88702),
-        ``hypromellose (pharmacy)`` (88771/89039/112734/112858) and
-        ``MHPC (Culminal 20000)`` are different materials.  A grade token is
-        attributed to the nearest excipient name on the same line, and the
-        canonical key matches the rule-engine excipient value.
-        """
-        excipient_re = re.compile(
-            r"(?<![A-Za-z])(hypromellose|HPMC|MHPC|HMPC|methylcellulose|"
-            r"PEG(?:[ \t]*8000)?|hyaluronic[ \t]+acid|HA)(?![A-Za-z])",
-            re.IGNORECASE,
-        )
-        grade_re = re.compile(
-            r"(?<![A-Za-z])(pharmacy|pharma|Merck|Culminal(?:[ \t]*20000)?)"
-            r"(?![A-Za-z])",
-            re.IGNORECASE,
-        )
-        grades: Dict[str, str] = {}
-        for line in (text or "").splitlines():
-            excipients = [
-                (
-                    match.start(),
-                    re.sub(r"\s+", " ", match.group(1).strip()).lower(),
-                )
-                for match in excipient_re.finditer(line)
-            ]
-            if not excipients:
-                continue
-            for grade in grade_re.finditer(line):
-                _, nearest = min(
-                    excipients, key=lambda item: abs(item[0] - grade.start())
-                )
-                raw = grade.group(1).strip()
-                low = raw.lower()
-                if low.startswith("culminal"):
-                    label = "Culminal 20000"
-                elif low.startswith("pharma"):
-                    label = "pharmacy"
-                elif low == "merck":
-                    label = "Merck"
-                else:
-                    label = raw
-                grades.setdefault(nearest, label)
-        # Group-5/S9: the PEG grade is a trailing number ("PEG8000" /
-        # "PEG 8000" / "PEG 4000"), not a word, so it never reaches the
-        # word-grade scan above.
-        peg = re.search(r"PEG[ \t]*(\d{3,4})", text or "", re.IGNORECASE)
-        if peg:
-            grades.setdefault("peg", peg.group(1))
-        return grades
-
-    @staticmethod
-    def _graded_excipient(value: str, grades: Dict[str, str]) -> str:
-        """Append the formulation grade to *value* when one is recorded."""
-        raw = str(value or "").strip()
-        if not raw or "(" in raw or not grades:
-            return raw
-        aliases = {
-            "hpmc": "hypromellose",
-            "mhpc": "hypromellose",
-            "hmpc": "hypromellose",
-            "ha": "hyaluronic acid",
-            "peg 8000": "peg",
-        }
-        low = re.sub(r"\s+", " ", raw.lower())
-        grade = grades.get(low) or grades.get(aliases.get(low, ""))
-        if not grade and low.startswith("peg"):
-            grade = grades.get("peg")
-        if grade and low.startswith("peg") and str(grade).isdigit():
-            # The PEG grade is a numeric polymer length, not a parenthetical
-            # material grade like "hypromellose (pharmacy)" (S9).  ``PEG8000``
-            # keeps its established spelling; the 113500 ``PEG 4000`` arm uses
-            # the spaced form the record writes.
-            return "PEG8000" if str(grade) == "8000" else f"PEG {grade}"
-        return f"{raw} ({grade})" if grade else raw
-
-    def _apply_excipient_grades(
-        self, exp_meta: Dict[str, Any], grades: Dict[str, str]
-    ) -> None:
-        """Rewrite excipient factor values with the recorded grade (S10).
-
-        Runs after the factor values/combinations are final so the *sample*
-        factor values carry ``hypromellose (Merck)`` / ``methylcellulose
-        (Culminal 20000)`` — the material, not just the polymer class.
-        """
-        if not grades:
-            return
-        factor_values = exp_meta.get("factor_values") or {}
-        excipients = factor_values.get("excipient")
-        if excipients:
-            factor_values["excipient"] = sorted(
-                {self._graded_excipient(value, grades) for value in excipients}
-            )
-        for combo in exp_meta.get("factor_combinations") or []:
-            if combo.get("excipient"):
-                combo["excipient"] = self._graded_excipient(
-                    combo["excipient"], grades
-                )
-            extra = combo.get("_excipient_extra") or []
-            if extra:
-                combo["_excipient_extra"] = [
-                    self._graded_excipient(value, grades) for value in extra
-                ]
-
     def _eln_is_note_only(self, eln: Dict[str, Any]) -> bool:
         """Whether an ELN record is note/results-only (no lab content).
 
@@ -2807,15 +1862,13 @@ class ISAJsonGenerator:
             return False
         return len(self._eln_narrative_text(eln)) < 80
 
-    def _attachment_assay_keys(
-        self, eln: Dict[str, Any], frap_series: bool = False
-    ) -> List[str]:
+    def _attachment_assay_keys(self, eln: Dict[str, Any], frap_series: bool = False) -> List[str]:
         """Route attachment MIME/extension to assay keys (defect S6/S7).
 
         ``xlsx`` -> fluorescence measurement, ``pptx`` -> microscopy (FRAP
         gallery when the record says FRAP), ``docx`` -> documentation unless
         the attachment is a microscopy write-up (``Microscopy of purified
-        pVV019 different additives.docx``).
+        sample different additives.docx``).
 
         Group-4 defect S7: every ``pptx`` in this archive is a microscopy
         gallery, so it must not fall back to ``documentation`` when the prose
@@ -2837,13 +1890,9 @@ class ISAJsonGenerator:
         # "fine tuning additives", 114959 "tuning of S5", 121735 "pharma grade
         # additives") are documentation.  A record with a real fluorescence
         # signal (YFP, fluorimetry, TECAN) keeps its workbooks as fluorescence.
-        fluorescence_record = bool(
-            re.search(r"yfp|fluoresc|fluorimetr|tecan|intensity", text)
-        )
+        fluorescence_record = bool(re.search(r"yfp|fluoresc|fluorimetr|tecan|intensity", text))
         title_low = str(eln.get("title") or "").lower()
-        composition_record = bool(
-            re.search(r"additiv|composition|layout|excell", title_low)
-        ) or (
+        composition_record = bool(re.search(r"additiv|composition|layout|excell", title_low)) or (
             bool(re.search(r"tuning|tunning|optimi[sz]", title_low))
             and bool(re.search(r"additiv", text))
         )
@@ -2853,9 +1902,7 @@ class ISAJsonGenerator:
             ext = str(record.get("extension") or "").lower().lstrip(".")
             if not ext:
                 ext = Path(str(record.get("fileName") or "")).suffix.lower().lstrip(".")
-            name = " ".join(
-                str(record.get(key) or "") for key in ("name", "fileName")
-            ).lower()
+            name = " ".join(str(record.get(key) or "") for key in ("name", "fileName")).lower()
             key = ""
             if ext in ("xlsx", "xls", "csv", "ods"):
                 if frap_series:
@@ -2888,17 +1935,18 @@ class ISAJsonGenerator:
     ) -> Optional[Dict[str, Any]]:
         """Apply an ELN sidecar to *exp_meta* in place (shared by both paths).
 
-        Used by :meth:`_group_experiments_into_studies` (batch pipeline) and
-        by :meth:`generate_study` (GUI path, defect S10).  Handles:
-
-        * note-only records (documentation assay, no fabricated factors),
-        * one factor combination per condition line, with document-level
-          prose factors merged into every condition sample (S3/D10),
-        * assay inference from prose keywords AND attachment MIME (S5/S6).
+        Used by :meth:`_group_experiments_into_studies` (batch pipeline) and by
+        :meth:`generate_study` (GUI path).  The generic mechanism lives here:
+        sidecar discovery, condition/text extraction, the document-level merge,
+        factor declaration/usage and assay inference.  Every domain derivation
+        is delegated to the active :class:`ElnSemantics` hooks
+        (``prepare``, ``post_extract``, ``post_process``, ``finalize``,
+        ``enrich_metadata``), which are no-ops without a profile.
         """
         eln = self._load_eln_sidecar(folder_path)
         if not eln:
             return None
+        semantics = get_profile().get_eln_semantics()
         eln_summary = {
             "docId": eln.get("docId", ""),
             "title": eln.get("title", ""),
@@ -2911,298 +1959,88 @@ class ISAJsonGenerator:
             "attachment_records": eln.get("attachment_records") or [],
             "missing_binaries": eln.get("missing_binaries") or [],
             "record_name": eln.get("record_name", ""),
-            # Keep the stripped prose on the summary: source/organism and the
-            # global-incubation detection read it (Group-2 defects 5 and 11).
+            # Keep the stripped prose on the summary: source/organism and
+            # incubation detection read it.
             "plain_text": eln.get("plain_text") or "",
         }
         exp_meta["eln"] = eln_summary
-        # Group-4 defect S3: "without MBP" in the folder name became the
-        # treatment (MBP) and the real construct was lost (112734's
-        # "unassigned construct").  A component named only as *removed* is a
-        # modifier, never a protein variant.
-        removed_components = {
-            match.group(1).upper()
-            for match in re.finditer(
-                r"(?:wo|ohne|without)[ \t]+(?:addition[ \t]+of[ \t]+)?"
-                r"(MBP|PPEP1|YFP|ZZ)(?![A-Za-z])",
-                " ".join(
-                    [
-                        str(eln.get("title") or ""),
-                        str(eln.get("plain_text") or ""),
-                    ]
-                ),
-                re.IGNORECASE,
-            )
-        }
-        if removed_components:
-            exp_meta["protein_variants"] = [
-                variant
-                for variant in (exp_meta.get("protein_variants") or [])
-                if str(variant).upper() not in removed_components
-            ]
 
-        if self._eln_is_note_only(eln):
+        prepare_hook = getattr(semantics, "prepare", None)
+        if callable(prepare_hook):
+            prepare_hook(exp_meta, eln_summary)
+
+        note_only_hook = getattr(semantics, "note_only", None)
+        is_note_only = (
+            note_only_hook(eln_summary)
+            if callable(note_only_hook)
+            else self._eln_is_note_only(eln_summary)
+        )
+        if is_note_only:
             exp_meta["factor_combinations"] = []
             exp_meta["factor_values"] = {}
             exp_meta["assay_types"] = ["documentation"]
             exp_meta["eln_note_only"] = True
+            # A results-only record still needs its profile source metadata
+            # (the record is *about* that material even without lab factors).
+            enrich_hook = getattr(semantics, "enrich_metadata", None)
+            if callable(enrich_hook):
+                enrich_hook(exp_meta, eln_summary)
             return eln
 
-        condition_combos, condition_values = self._extract_eln_conditions(eln, exp_name)
-        text_values, text_combos = self._extract_eln_text_factors(eln, exp_name)
-        # ``from stock`` is an ARM-level preparation marker (87111's re-run
-        # round, carried by the minted arm text).  The prose also uses "stock
-        # solution" for the protein itself ("The stock solution contains 23 uM
-        # pVV019", 112858), which must not become a document-wide modifier.
-        text_values.get("modifier", set()).discard("from stock")
-        # Attachment names carry semantic modifiers that the prose abbreviates
-        # ("…_wo_MBP___Eylea_after_SEC___hypromellose_or_PEG").  Scan them for
-        # the modifier vocabulary only — never for process steps.
-        attachment_names = " ".join(
-            str(record.get("fileName") or "")
-            for record in (eln.get("attachment_records") or [])
-            if record.get("present")
-        )
-        extra_modifiers = set()
-        for canonical, pattern in (
-            ("after SEC", r"after[ _-]*SEC"),
-            ("ohne BSA", r"without[ _-]*BSA"),
-            ("ohne MBP", r"(?<![A-Za-z])wo[ _-]*MBP"),
-        ):
-            if re.search(pattern, attachment_names, re.IGNORECASE):
-                extra_modifiers.add(canonical)
-        if extra_modifiers:
-            text_values.setdefault("modifier", set()).update(extra_modifiers)
+        condition_combos, condition_values = self._extract_eln_conditions(eln, exp_name, semantics)
+        text_values, text_combos = self._extract_eln_text_factors(eln, exp_name, semantics)
 
-        # Defects S10/S7 (shared fixes): normalise the construct spelling and
-        # drop record-level Series metadata from the per-sample vocabulary.
-        self._normalize_pvv_treatments(condition_values)
-        self._normalize_pvv_treatments(text_values)
-        for combo in list(condition_combos) + list(text_combos):
-            treatment = combo.get("treatment")
-            if isinstance(treatment, str):
-                combo["treatment"] = self._normalize_pvv_label(treatment)
-            elif isinstance(treatment, (list, tuple, set)):
-                combo["treatment"] = [
-                    self._normalize_pvv_label(str(item)) for item in treatment
-                ]
-        self._strip_series_modifiers(condition_values, condition_combos)
-        self._strip_series_modifiers(text_values, text_combos)
-
-        # Defect S5 (shared fix): a record-wide absence ("… S5.3 without BSA")
-        # applies to every sample even when the arms carry their own ±PPEP1
-        # sign modifier, which would otherwise suppress the document-level
-        # modifier merge in ``_build_samples``.
-        for absence in self._eln_record_absence_modifiers(eln):
-            condition_values.setdefault("modifier", set()).add(absence)
-            text_values.setdefault("modifier", set()).add(absence)
-            for combo in condition_combos:
-                self._add_combo_modifier(combo, absence)
+        post_extract_hook = getattr(semantics, "post_extract", None)
+        if callable(post_extract_hook):
+            post_extract_hook(
+                exp_meta,
+                eln_summary,
+                condition_values,
+                condition_combos,
+                text_values,
+                text_combos,
+            )
 
         merged: Dict[str, Set[str]] = {
-            key: set(values)
-            for key, values in (exp_meta.get("factor_values") or {}).items()
+            key: set(values) for key, values in (exp_meta.get("factor_values") or {}).items()
         }
         for source in (condition_values, text_values):
             for key, values in source.items():
                 merged.setdefault(key, set()).update(values)
 
         if condition_combos:
-            # Document-level prose factors that the condition lines do not
-            # carry (PPEP1 13 uM in 21713/24105, a 1:1 VH dilution, stock
-            # doses) attach to EVERY condition sample.  Multi-valued
-            # document axes are not injected (they would contradict the
-            # per-condition values).
-            # Only document-level quantities that genuinely apply to every
-            # condition are merged: cleavage/receptor doses and the VH dilution
-            # ratio.  Protein concentration / temperature / time / excipient
-            # dose are condition-specific and must not overwrite (or invent) a
-            # per-well value.
-            # ``dilution_ratio`` is deliberately NOT a document dimension: the
-            # record-level "diluted 1:1 to VH" applies only to the VH arms and
-            # is derived per arm (Group-3 defect S5).
-            # ``protein_concentration`` IS a document-level dimension for the
-            # INM records (Group-4 defect S4): 89039/88702/80637/87111 state
-            # one working protein dose that every arm shares, and the arms
-            # themselves do not repeat it.
-            doc_merge_keys = {
-                "ppep1_concentration",
-                "eylea_concentration",
-                "protein_concentration",
-            }
-            # A dose that appears ONLY as a stock declaration ("Eylea
-            # 40 mg/ml = 348 uM") is a reagent-table line, not a condition:
-            # it must never be stamped on every sample (31961/81930/82064
-            # stock fan-out, Group-3 defect S2).
-            stock_only_agents = self._eln_stock_only_agents(
-                str(eln.get("plain_text") or "")
-            )
-            doc_protein_dose = self._eln_document_protein_dose(eln)
-
-            def _doc_value(key: str, values: Set[str]) -> Optional[str]:
-                """Pick the document-level value to apply to every condition.
-
-                For cleavage/receptor doses the prose also repeats the
-                *per-protein* working dose ("1 uM PPEP1 per 20 uM protein"),
-                which must not win over the record-level dose (113338:
-                227 uM, not 1 uM).  Pick the largest numeric dose.
-                """
-                if key == "protein_concentration" and doc_protein_dose:
-                    # The rule engine reads the pVV *stock* line ("pVV019 106
-                    # uM", 89039 / "pVV019 543 uM", 88702); the record-level
-                    # working protein dose is the title / "N uM was measured"
-                    # statement (Group-4 defect S4).
-                    return doc_protein_dose
-                if len(values) == 1:
-                    return next(iter(values))
-                if key in ("ppep1_concentration", "eylea_concentration"):
-                    def _num(text: str) -> float:
-                        match = re.search(r"\d+(?:[.,]\d+)?", str(text))
-                        return float(match.group(0).replace(",", ".")) if match else -1.0
-
-                    return max(values, key=_num)
-                return None
-
-            # If ANY condition line already carries a dimension, the record
-            # has per-condition doses and the document-level stock value must
-            # not be injected (34260: "Eylea 40 mg/ml = 348 uM" is a stock
-            # line, while the wells carry 32/16/... uM).
-            combo_present: Set[str] = set()
-            for combo in condition_combos:
-                combo_present.update(combo.keys())
-            seed_combos: List[Dict[str, str]] = []
-            for combo in condition_combos:
-                enriched = dict(combo)
-                modifiers = str(enriched.get("modifier", ""))
-                for key, values in text_values.items():
-                    if key not in doc_merge_keys or key in enriched:
-                        continue
-                    if key in combo_present:
-                        continue
-                    agent = key.split("_concentration", 1)[0]
-                    if agent in stock_only_agents:
-                        continue
-                    if key == "ppep1_concentration" and "ohne PPEP1" in modifiers:
-                        continue
-                    # Group-5 B9: a presence/absence marker means the record
-                    # never stated a per-arm agent dose; the reagent-table
-                    # stock (PPEP1 52 uM / Eylea 348 uM) must not be injected.
-                    if key in ("ppep1_concentration", "eylea_concentration"):
-                        agent = key.split("_concentration", 1)[0]
-                        marker_text = str(enriched.get("modifier") or "").lower()
-                        if (
-                            f"{agent} present" in marker_text
-                            or f"{agent} absent" in marker_text
-                            or f"ohne {agent}" in marker_text
-                        ):
-                            continue
-                    # A control arm is not part of the dose series: the
-                    # reagent-table dose must not be invented for it.
-                    if enriched.get("control_type"):
-                        continue
-                    chosen = _doc_value(key, values)
-                    if chosen is None:
-                        continue
-                    enriched[key] = chosen
-                # Group-4 defect S4: the record-level working protein dose
-                # applies to every arm that does not state its own.  The
-                # per-combo guard (not the document-wide ``combo_present``)
-                # keeps a per-arm series authoritative.
-                if (
-                    doc_protein_dose
-                    and "protein_concentration" not in enriched
-                    and not enriched.get("control_type")
-                ):
-                    enriched["protein_concentration"] = doc_protein_dose
-                seed_combos.append(enriched)
-            # Negative-axis consistency (±MHPC / ±PPEP1 conditions must not
-            # carry the removed component): the excipient token still matches
-            # inside "-MHPC", and the document-level PPEP1 dose must not be
-            # attached to a "without PPEP1" sample.
-            for combo in seed_combos:
-                modifiers = str(combo.get("modifier", ""))
-                if "ohne PPEP1" in modifiers:
-                    combo.pop("ppep1_concentration", None)
-                if "ohne MHPC" in modifiers and combo.get("excipient") in (
-                    "MHPC",
-                    "HPMC",
-                    "hypromellose",
-                    "Culminal 20000",
-                ):
-                    combo.pop("excipient", None)
-            exp_meta["factor_combinations"] = seed_combos
-            # Genuinely global record-level conditions: an explicit
-            # "Everything 1 hour 37 °C" incubation applies to every sample
-            # (25404); a document-level "Positive control pVV024" types the
-            # matching protein's samples.  Stock doses never take this path.
-            global_incubation = self._eln_global_incubation(eln)
-            doc_controls = self._eln_document_controls(eln)
-            # Group-4 defect S5: when the record says Eylea is present but
-            # only ever states the reagent-table stock ("Eylea 40 mg/ml =
-            # 348 uM"), the documented 0.8 × protein working ratio gives the
-            # intended Eylea dose (20 uM protein -> 16 uM), never the stock.
-            eylea_ratio_applies = (
-                "eylea" in stock_only_agents
-                and self._eln_eylea_present(
-                    " ".join(
-                        [
-                            str(eln.get("title") or ""),
-                            str(eln.get("plain_text") or ""),
-                        ]
-                    )
+            post_process_hook = getattr(semantics, "post_process", None)
+            if callable(post_process_hook):
+                post_process_hook(
+                    exp_meta,
+                    eln_summary,
+                    condition_values,
+                    condition_combos,
+                    text_values,
+                    text_combos,
                 )
-            )
-            for combo in seed_combos:
-                for key, value in global_incubation.items():
-                    combo.setdefault(key, value)
-                if doc_controls:
-                    treatment = str(combo.get("treatment", ""))
-                    for control_type, protein in doc_controls:
-                        if treatment and protein and treatment.lower() == protein.lower():
-                            combo.setdefault("control_type", control_type)
-                modifiers_low = str(combo.get("modifier") or "").lower()
-                if (
-                    eylea_ratio_applies
-                    and "eylea_concentration" not in combo
-                    and not combo.get("control_type")
-                    # Group-5 B8: a presence/absence marker means the record
-                    # never stated a per-arm Eylea dose — do not synthesise.
-                    and "eylea present" not in modifiers_low
-                    and "ohne eylea" not in modifiers_low
-                    and "eylea absent" not in modifiers_low
-                ):
-                    protein_dose = self._numeric_protein_concentration(combo)
-                    if protein_dose is not None:
-                        combo["eylea_concentration"] = self._format_dose(
-                            protein_dose
-                            * self._INM_AGENT_RATIOS["eylea_concentration"]
-                        )
-            # Declare ONLY values the final samples carry (Group-2 defect 7:
-            # the prose also names stock doses/growth temperatures that never
-            # reach a sample, and those must not become empty declared
-            # factors).  ``modifier`` / ``process_step`` / ``excipient`` are
+            if not exp_meta.get("factor_combinations"):
+                exp_meta["factor_combinations"] = [dict(combo) for combo in condition_combos]
+            # Declare ONLY values the final samples carry (a document-level
+            # stock/growth value that never reaches a sample must not become an
+            # empty declared factor).  ``modifier`` / ``process_step`` are
             # document-level dimensions ``_build_samples`` attaches to every
             # sample, so they stay declared even though they are not combos.
             declared: Dict[str, Set[str]] = {}
-            for combo in seed_combos:
+            for combo in exp_meta.get("factor_combinations") or []:
                 for key, value in self._expand_combo_items(combo):
                     declared.setdefault(key, set()).add(str(value))
-            # ``excipient`` is per-arm (S3): the buffer recipe is a study
-            # comment, never a document-level excipient stamped on every
-            # sample.
             for extra_key in ("modifier", "process_step"):
-                values = text_values.get(extra_key)
-                if values:
-                    declared.setdefault(extra_key, set()).update(values)
+                extra_values = text_values.get(extra_key)
+                if extra_values:
+                    declared.setdefault(extra_key, set()).update(extra_values)
             merged = declared
         elif text_combos:
-            # No plate map and no prose axis: never build a document-level
-            # text cross-product (36961 produced 28 samples from a 7-reagent
-            # recipe instead of the 12 true tuples, Group-3 defect S2).  Fall
-            # back to one documentation sample; the prose factors are not
-            # declared because no sample carries them — except the
-            # document-level ``modifier``/``process_step`` dimensions that
-            # the fallback sample attaches (Group-4 defect S3b).
+            # No plate map and no prose axis: never build a document-level text
+            # cross-product.  Fall back to one documentation sample; the prose
+            # factors are not declared because no sample carries them — except
+            # the document-level ``modifier``/``process_step`` dimensions that
+            # the fallback sample attaches.
             exp_meta["factor_combinations"] = []
             merged = {
                 key: set(values)
@@ -3211,41 +2049,17 @@ class ISAJsonGenerator:
             }
 
         exp_meta["factor_values"] = {key: sorted(values) for key, values in merged.items()}
-        self._prune_construct_treatments(
-            exp_meta.setdefault("factor_values", {}),
-            exp_meta.get("factor_combinations") or [],
-        )
-        # Group-4 defect S10: carry the formulation grade (pharmacy / Merck /
-        # Culminal) in the excipient value when the record names it.
-        self._apply_excipient_grades(
-            exp_meta,
-            self._eln_excipient_grades(
-                " ".join(
-                    [
-                        str(eln.get("title") or ""),
-                        str(eln.get("plain_text") or ""),
-                    ]
-                )
-            ),
-        )
-        # Group-4 defect S3: the construct panel is the ELN treatment factor,
-        # never a removed tag.  Keep any real variant already detected.
-        eln_treatments = [
-            str(item)
-            for item in (exp_meta.get("factor_values") or {}).get("treatment") or []
-            if str(item).lower().startswith("pvv")
-        ]
-        if eln_treatments:
-            variants = list(exp_meta.get("protein_variants") or [])
-            for variant in sorted(set(eln_treatments)):
-                if variant not in variants:
-                    variants.append(variant)
-            exp_meta["protein_variants"] = variants
 
-        # Group-7 defect S4: the structured series miner tags its arms with
-        # ``series: "frap"``; that tag is the evidence that the record's
-        # imaging deck is a FRAP/condensate gallery, so the deck and the
-        # workbook route to the single ``frap`` assay.
+        finalize_hook = getattr(semantics, "finalize", None)
+        if callable(finalize_hook):
+            finalize_hook(exp_meta, eln_summary)
+        enrich_hook = getattr(semantics, "enrich_metadata", None)
+        if callable(enrich_hook):
+            enrich_hook(exp_meta, eln_summary)
+
+        # A structured series miner may tag its arms with ``series``; that tag
+        # is the evidence that the record's imaging deck is a gallery, so the
+        # deck and the workbook route to the single ``frap`` assay.
         frap_series = any(
             isinstance(condition, dict) and condition.get("series") == "frap"
             for condition in (eln.get("conditions") or [])
@@ -3257,11 +2071,8 @@ class ISAJsonGenerator:
             if key not in assay_keys:
                 assay_keys.append(key)
         # The unconditional folder-name "microscopy" default is not evidence
-        # for an ELN record: when nothing in the prose or the attachments
-        # supports it, drop it (27515/95587/120220 and 29734's phantom
-        # fluorescence assay mined from the word "TECAN", Group-3 defect S11).
-        # ``data`` is a file-type bucket, not an assay template; an ELN
-        # record's evidence is the prose/attachment routing above.
+        # for an ELN record: drop it unless the prose/attachments support it.
+        # ``data`` is a file-type bucket, not an assay template.
         current = [key for key in (exp_meta.get("assay_types") or []) if key != "data"]
         if current == ["microscopy"] and "microscopy" not in assay_keys:
             current = []
@@ -3271,256 +2082,40 @@ class ISAJsonGenerator:
         exp_meta["assay_types"] = current or ["documentation"]
         return eln
 
-    @staticmethod
-    def _eln_series_hints(title: str) -> List[Dict[str, str]]:
-        """Return Series/Supersedes hints parsed from an ELN title."""
-        hints: List[Dict[str, str]] = []
-
-        def _add(name: str, value: str) -> None:
-            if value and not any(h["name"] == name and h["value"] == value for h in hints):
-                hints.append({"name": name, "value": value})
-
-        match = re.search(r"(?<![A-Za-z0-9])S\d+(?![A-Za-z0-9])", title or "")
-        if match:
-            _add("Series", match.group(0))
-        match = re.search(r"repeat\s+v\d+", title or "", re.IGNORECASE)
-        if match:
-            _add("Series", match.group(0))
-        if "reproducibility" in (title or "").lower():
-            _add("Series", "reproducibility")
-        if (title or "").lower().startswith("results from analysis"):
-            _add("Supersedes", "preceding analysis records")
-        return hints
-
-    @staticmethod
-    def _eln_buffer_recipe(text: str) -> Tuple[str, str]:
-        """Return ``(volume, recipe)`` for a ``Final composition (per N ml)`` line.
-
-        Defect S11: records write the recipe ``per 1 ml`` *or* ``per 0.5 ml``
-        (113820/114768); the volume is kept so the study comment can name it
-        exactly.  Returns ``("", "")`` when there is no recipe line.
-        """
-        match = re.search(
-            r"Final composition[ \t]*\(per[ \t]+(\d+(?:[.,]\d+)?)[ \t]*ml\)"
-            r"[ \t]*\n[ \t]*(.+)",
-            text or "",
-            re.IGNORECASE,
-        )
-        if not match:
-            return "", ""
-        volume = f"per {match.group(1).replace(',', '.')} ml"
-        return volume, match.group(2).strip()
-
-    @staticmethod
-    def _eln_stated_doses(text: str) -> List[str]:
-        """Return the stated working-dose anchors (Eylea/PPEP1 ratios)."""
-        anchors: List[str] = []
-        for match in re.finditer(
-            r"(\d+(?:[.,]\d+)?)\s*(?:uM|µM)\s+in\s+final[ \t]+solution",
-            text or "",
-            re.IGNORECASE,
-        ):
-            anchor = f"Eylea {match.group(1).replace(',', '.')} uM in final solution"
-            if anchor not in anchors:
-                anchors.append(anchor)
-        for match in re.finditer(
-            r"(\d+(?:[.,]\d+)?)\s*(?:uM|µM)\s+per\s+"
-            r"(\d+(?:[.,]\d+)?)\s*(?:uM|µM)\s+protein",
-            text or "",
-            re.IGNORECASE,
-        ):
-            anchor = (
-                f"PPEP1 {match.group(1).replace(',', '.')} uM per "
-                f"{match.group(2).replace(',', '.')} uM protein"
-            )
-            if anchor not in anchors:
-                anchors.append(anchor)
-        return anchors
-
-    def _build_eln_study_comments(self, eln: Dict[str, Any]) -> List[Dict[str, str]]:
-        """Build the ELN provenance comments (docId, dates, ledger, series)."""
-        doc_id = str(eln.get("docId") or "")
-        title = str(eln.get("title") or "")
-        comments: List[Dict[str, str]] = [
-            {"name": "RSpace docId", "value": doc_id},
-            {"name": "ELN title", "value": title},
-        ]
-        author = str(eln.get("author") or "")
-        if author:
-            comments.append({"name": "ELN author", "value": author})
-        created = str(eln.get("creationDate") or "")
-        if created:
-            comments.append({"name": "ELN created", "value": created})
-        modified = str(eln.get("lastModifiedDate") or "")
-        if modified:
-            comments.append({"name": "ELN modified", "value": modified})
-        folder_name = str(eln.get("folderName") or "")
-        folder_id = str(eln.get("folderId") or "")
-        if folder_name or folder_id:
-            value = folder_name + (f" ({folder_id})" if folder_id else "")
-            comments.append({"name": "ELN folder", "value": value})
-        comments.extend(self._eln_series_hints(title))
-        # 114797's ``S5 was a winner`` is the outcome of the additive screen;
-        # it is a study-level result, not a per-sample condition (S1).
-        winner = re.search(
-            r"\b(S\d+)\s+was\s+a\s+winner", str(eln.get("plain_text") or ""),
-            re.IGNORECASE,
-        )
-        if winner:
-            comments.append(
-                {"name": "Formulation winner", "value": winner.group(1)}
-            )
-        # The buffer recipe is a study-level fact, not a per-sample excipient
-        # (Group-3 defect S3): "Final composition (per 1 ml) …" becomes one
-        # comment instead of being stamped on every sample.
-        volume, recipe = self._eln_buffer_recipe(str(eln.get("plain_text") or ""))
-        if recipe:
-            comments.append({"name": f"Formulation ({volume})", "value": recipe})
-        # Group-4 defect S9: the dilution buffer (VH buffer / DPBS) is a
-        # diluent, not an excipient.  It stays a ``dilution_ratio`` on the arm
-        # and one study-level ``Diluent`` comment instead of a second
-        # ``excipient`` value stamped on every sample.
-        plain = str(eln.get("plain_text") or "")
-        if re.search(r"ALCON", plain, re.IGNORECASE) and re.search(
-            r"part[ \t]+II", plain, re.IGNORECASE
-        ):
-            # S9: the pharma-grade buffer is a named material, not a flattened
-            # "ALCON" token.
-            comments.append(
-                {"name": "Buffer additive", "value": "ALCON BSS plus (part II)"}
-            )
-        if re.search(r"dilut\w*[^.;\n]{0,40}?(?:into|to|in)\b", plain, re.IGNORECASE):
-            if re.search(
-                r"vitreous[ \t]+(?:humor|buffer)|(?<![A-Za-z])VH\b",
-                plain,
-                re.IGNORECASE,
-            ):
-                comments.append({"name": "Diluent", "value": "VH buffer"})
-            elif re.search(r"(?<![A-Za-z])DPBS(?![A-Za-z])", plain):
-                comments.append({"name": "Diluent", "value": "DPBS"})
-        anchors = self._eln_stated_doses(str(eln.get("plain_text") or ""))
-        if anchors:
-            comments.append(
-                {"name": "Formulation (stated doses)", "value": "; ".join(anchors)}
-            )
-
-        records = [r for r in (eln.get("attachment_records") or []) if isinstance(r, dict)]
-        missing = [str(name) for name in (eln.get("missing_binaries") or []) if name]
-
-        def _names(items: List[str], limit: int = 6) -> str:
-            shown = items[:limit]
-            return ", ".join(shown) + (", …" if len(items) > limit else "")
-
-        if missing:
-            comments.append(
-                {
-                    "name": "Attachments (binary not in export)",
-                    "value": f"{len(missing)} — {_names(missing)}",
-                }
-            )
-        if records:
-            names = [str(r.get("fileName") or r.get("name") or "") for r in records]
-            names = [name for name in names if name]
-            # Derive the label from the attachment ledger's ``copied`` flag
-            # (materialize copies every present binary): the old wording
-            # claimed "not imported" even though the binaries are imported
-            # (Group-2 defect 10).
-            copied = sum(
-                1 for r in records if r.get("copied", r.get("present"))
-            )
-            if copied:
-                detail = f"{copied} copied"
-                if missing:
-                    detail += f", {len(missing)} missing"
-                label = f"Attachments ({detail})"
-            else:
-                label = "Attachment records"
-            comments.append({"name": label, "value": f"{len(records)} — {_names(names)}"})
-        condition_count = len(eln.get("conditions") or [])
-        if condition_count:
-            comments.append(
-                {"name": "ELN condition lines", "value": str(condition_count)}
-            )
-        if str(eln.get("record_name") or ""):
-            comments.append({"name": "ELN record XML", "value": str(eln["record_name"])})
-        return comments
-
-    def _build_eln_study_description(
-        self, eln: Dict[str, Any], meta: Dict[str, Any], folder_name: str
+    def _build_eln_title_description(
+        self,
+        exp_meta: Dict[str, Any],
+        folder_name: str,
+        fcs_summary: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, str]:
-        """Build (title, description) for an ELN-backed study.
+        """Return ``(title, description)`` for an ELN-backed study.
 
-        The title is the ELN record name verbatim; the description names the
-        protein variant(s), excipients, assays and the ELN date so it never
-        falls back to the generic "biological samples" placeholder.
+        The title is the ELN record name (or the folder name); the description
+        is produced by the profile's ``study_description`` hook, which receives
+        the generic description as its default plus the display context it
+        needs.  With no profile the generic description is returned.
         """
+        eln = exp_meta.get("eln") or {}
         title = str(eln.get("title") or folder_name)
-        doc_id = str(eln.get("docId") or "")
-        parts: List[str] = []
-        lead = (
-            f"This study covers ELN record {doc_id}"
-            if doc_id
-            else "This study covers an ELN record"
+        _, generic_description = self._build_study_description(
+            exp_meta.get("experiment_id", "") or folder_name,
+            exp_meta,
+            folder_name,
+            fcs_summary=fcs_summary,
         )
-        if eln.get("title"):
-            lead += f" '{title}'"
-        author = str(eln.get("author") or "")
-        if author:
-            lead += f" recorded by {author}"
-        created = str(eln.get("creationDate") or "")
-        if created:
-            lead += f" on {created.split('T')[0]}"
-        parts.append(lead + ".")
-
-        if meta.get("eln_note_only"):
-            parts.append(
-                "Results-only record: only attached result files were documented; "
-                "no laboratory condition factors were extracted."
-            )
-            assay_keys = list(meta.get("assay_types") or [])
-            if assay_keys:
-                labels = [_ASSAY_DISPLAY_NAMES.get(key, key) for key in assay_keys]
-                parts.append(f"Assays: {'; '.join(labels)}.")
-            return title, " ".join(parts)
-
-        factor_values = meta.get("factor_values") or {}
-        protein_names = _get_protein_names()
-        treatments = self._dedupe_labels(
-            [protein_names.get(v, v) for v in sorted(factor_values.get("treatment") or [])]
+        semantics = get_profile().get_eln_semantics()
+        context = {
+            "factor_values": exp_meta.get("factor_values") or {},
+            "assay_types": exp_meta.get("assay_types") or [],
+            "note_only": bool(exp_meta.get("eln_note_only")),
+            "protein_names": _get_protein_names(),
+            "assay_labels": _ASSAY_DISPLAY_NAMES,
+        }
+        hook = getattr(semantics, "study_description", None)
+        description = (
+            hook(eln, generic_description, context) if callable(hook) else generic_description
         )
-        if treatments:
-            parts.append(f"Protein variants / treatments: {', '.join(treatments)}.")
-        excipients = sorted(factor_values.get("excipient") or [])
-        if excipients:
-            parts.append(f"Excipients: {', '.join(excipients)}.")
-        # Document-level quantities that individual condition lines may not
-        # repeat (protein / Eylea / PPEP1 doses, excipient doses, dilution
-        # series, modifiers and process steps) — surfaced so nothing mined
-        # from the ELN prose is invisible in the study description.
-        for key, label in (
-            ("protein_concentration", "Protein concentrations"),
-            ("eylea_concentration", "Eylea concentrations"),
-            ("ppep1_concentration", "PPEP1 concentrations"),
-            ("excipient_concentration", "Excipient doses"),
-            ("dilution_ratio", "Dilution ratios"),
-            ("incubation_temperature", "Incubation temperatures"),
-            ("incubation_time", "Incubation times"),
-            ("modifier", "Modifiers"),
-            ("process_step", "Process steps"),
-        ):
-            values = sorted(str(v) for v in factor_values.get(key) or [])
-            if values:
-                parts.append(f"{label}: {', '.join(values)}.")
-        assay_keys = list(meta.get("assay_types") or [])
-        if assay_keys:
-            labels = [_ASSAY_DISPLAY_NAMES.get(key, key) for key in assay_keys]
-            parts.append(f"Assays: {'; '.join(labels)}.")
-        condition_count = len(eln.get("conditions") or [])
-        if condition_count:
-            parts.append(
-                f"{condition_count} condition line(s) were extracted from the ELN record."
-            )
-        return title, " ".join(parts)
+        return title, description
 
     def generate_study(self, experiment_path, investigation_id: str, study_id: str) -> ISAStudy:
         """
@@ -3550,9 +2145,7 @@ class ISAJsonGenerator:
         file_names, subfolder_names = self._list_folder_contents(str(path))
         eln_present = self._load_eln_sidecar(str(path)) is not None
         scan_files = [
-            f
-            for f in (file_names or [])
-            if not f.replace("\\", "/").startswith("attachments/")
+            f for f in (file_names or []) if not f.replace("\\", "/").startswith("attachments/")
         ]
         exp_meta = self._extract_experiment_metadata(
             metadata.experiment_name or path.name,
@@ -3571,8 +2164,8 @@ class ISAJsonGenerator:
         # contains FCS files - feature 1, Phase 1)
         fcs_summary = self._extract_fcs_summary(str(path))
         if eln:
-            title, description = self._build_eln_study_description(
-                exp_meta["eln"], exp_meta, metadata.experiment_name or path.name
+            title, description = self._build_eln_title_description(
+                exp_meta, metadata.experiment_name or path.name, fcs_summary
             )
         else:
             title, description = self._build_study_description(
@@ -3598,7 +2191,9 @@ class ISAJsonGenerator:
 
         study_comments = self._build_study_comments(exp_meta, path.name)
         if exp_meta.get("eln"):
-            study_comments.extend(self._build_eln_study_comments(exp_meta["eln"]))
+            study_comments.extend(
+                get_profile().get_eln_semantics().provenance_comments(exp_meta["eln"])
+            )
 
         # Create study
         study = ISAStudy(
@@ -3798,14 +2393,12 @@ class ISAJsonGenerator:
             # For ELN records, pass an explicit (possibly empty) file list:
             # ``file_names=None`` would activate the name-keyword assay
             # fallback and invent assays from substrings of the materialized
-            # folder name (e.g. "h-e" inside "with-eylea").
+            # folder name (e.g. a short token inside a longer word).
             # Attachment binaries are data files, not condition text: their
             # names must not feed the factor engine (a filename like
-            # "purified_pVV019_..." invented a process step).
+            # "purified_sample_..." invented a process step).
             scan_files = [
-                f
-                for f in (file_names or [])
-                if not f.replace("\\", "/").startswith("attachments/")
+                f for f in (file_names or []) if not f.replace("\\", "/").startswith("attachments/")
             ]
             exp_meta = self._extract_experiment_metadata(
                 exp_metadata.experiment_name,
@@ -3817,7 +2410,7 @@ class ISAJsonGenerator:
             exp_id = exp_metadata.experiment_id
             study_id = f"study_{exp_id}"
             if not exp_meta.get("experiment_id"):
-                # Custom experiment patterns (e.g. ^(INM\d+)) are not the
+                # Custom experiment patterns are not the
                 # profile's default, so mirror the scanner-derived id.
                 exp_meta["experiment_id"] = exp_id
 
@@ -3832,10 +2425,10 @@ class ISAJsonGenerator:
             # experiment folder contains FCS files - feature 1, Phase 1)
             fcs_summary = self._extract_fcs_summary(getattr(exp_metadata, "folder_path", None))
             if exp_meta.get("eln"):
-                title, description = self._build_eln_study_description(
-                    exp_meta["eln"],
+                title, description = self._build_eln_title_description(
                     exp_meta,
                     exp_metadata.experiment_name or exp_id,
+                    fcs_summary,
                 )
             else:
                 title, description = self._build_study_description(
@@ -3864,7 +2457,7 @@ class ISAJsonGenerator:
             )
             if exp_meta.get("eln"):
                 study_comments.extend(
-                    self._build_eln_study_comments(exp_meta["eln"])
+                    get_profile().get_eln_semantics().provenance_comments(exp_meta["eln"])
                 )
             study = ISAStudy(
                 study_id=study_id,
@@ -4016,7 +2609,7 @@ class ISAJsonGenerator:
                         eln_condition_refs.add(samp.get("@id", ""))
                         break
 
-            # Subsumed-duplicate drop (GLUE full-run defect): a rule-engine
+            # Subsumed-duplicate drop (full-run defect): a rule-engine
             # label scanned without folder context (e.g. the bare sidecar-dir
             # name "PP 1.tif_files") yields a combo that is a strict factor
             # subset of a mapped sample's combo ("PP 1" vs "PP 1 @1h @n=1
@@ -4075,10 +2668,7 @@ class ISAJsonGenerator:
                         proc.outputs = [
                             o
                             for o in proc.outputs or []
-                            if not (
-                                isinstance(o, dict)
-                                and o.get("@id", "") in dropped_sample_ids
-                            )
+                            if not (isinstance(o, dict) and o.get("@id", "") in dropped_sample_ids)
                         ]
                 # Filter the assay material references to the dropped
                 # samples.
@@ -4086,10 +2676,7 @@ class ISAJsonGenerator:
                     assay_obj.materials["samples"] = [
                         ref
                         for ref in assay_obj.materials.get("samples", [])
-                        if not (
-                            isinstance(ref, dict)
-                            and ref.get("@id", "") in dropped_sample_ids
-                        )
+                        if not (isinstance(ref, dict) and ref.get("@id", "") in dropped_sample_ids)
                     ]
 
             # Ensure the assay protocol is declared at study level
@@ -4268,9 +2855,7 @@ class ISAJsonGenerator:
         Runs AFTER sample construction and orphan-dropping so it sees the
         final sample set.  Existing declarations are never duplicated.
         """
-        declared = {
-            f.get("@id", "") for f in study.factors or []
-        }
+        declared = {f.get("@id", "") for f in study.factors or []}
         referenced: List[str] = []
         for samp in study.materials.get("samples", []):
             for fv in samp.get("factorValues") or []:
@@ -4287,7 +2872,7 @@ class ISAJsonGenerator:
             factor_id = f"#factor/{name}"
             if factor_id in declared:
                 continue
-            eln_mode = study.study_id.startswith("study_INM")
+            eln_mode = any(c.get("name") == "RSpace docId" for c in (study.comments or []))
             factor_type = _factor_type_for(name, eln_mode=eln_mode)
             factor_name = _factor_display_name(name, eln_mode=eln_mode)
             study.factors.append(
@@ -4475,9 +3060,7 @@ class ISAJsonGenerator:
                 assay_type_key.lower(),
                 folder_root=Path(exp_metadata.folder_path) if exp_metadata.folder_path else None,
                 file_paths=(
-                    file_partition.get(assay_type_key)
-                    if file_partition is not None
-                    else None
+                    file_partition.get(assay_type_key) if file_partition is not None else None
                 ),
                 assay_comments=assay_comments,
             ),
@@ -4609,7 +3192,7 @@ class ISAJsonGenerator:
         Returns:
             List of data file dictionaries
         """
-        data_files = []
+        data_files: List[Dict[str, Any]] = []
 
         # Collect all files
         all_files = []
@@ -4686,6 +3269,7 @@ class ISAJsonGenerator:
         emitted_keys: List[Optional[tuple]] = []
         for file_path in all_files:
             file_path_obj = Path(file_path)
+            key: Optional[tuple] = None
             if folder_root is not None and not file_path_obj.is_absolute():
                 try:
                     full = folder_root / file_path_obj
@@ -4741,10 +3325,8 @@ class ISAJsonGenerator:
             # Sidecar dirs may carry a trailing export marker (e.g.
             # ``Medium.tif_files (genommen)``) — strip it before the
             # ``*_files`` test or the channel-split tiles inside are wrongly
-            # dropped as pyramidal tiles (GLUE full-run defect).
-            in_sidecar = any(
-                _is_sidecar_dir_name(part) for part in file_path_obj.parts
-            )
+            # dropped as pyramidal tiles (full-run defect).
+            in_sidecar = any(_is_sidecar_dir_name(part) for part in file_path_obj.parts)
             is_tile = "_c0x0-" in file_path_obj.name or "_c1x0-" in file_path_obj.name
             if is_tile and not in_sidecar:
                 continue
@@ -4762,9 +3344,7 @@ class ISAJsonGenerator:
                     rel = file_path_obj
                 top_dir = rel.parts[0].lower() if len(rel.parts) > 1 else ""
                 if top_dir and not _is_sidecar_dir_name(top_dir):
-                    owned = {
-                        k for k, v in self._ASSAY_DIR_OWNERS.items() if top_dir in v
-                    }
+                    owned = {k for k, v in self._ASSAY_DIR_OWNERS.items() if top_dir in v}
                     if owned and assay_type_key.lower() not in owned:
                         continue
 
@@ -4804,7 +3384,7 @@ class ISAJsonGenerator:
             display_name = file_path_obj.name
             if folder_root is not None and not file_path_obj.is_absolute():
                 display_name = file_path_obj.as_posix()
-            data_file = {
+            data_file: Dict[str, Any] = {
                 "@id": file_id,
                 "name": display_name,
                 "filename": display_name,
@@ -4846,15 +3426,11 @@ class ISAJsonGenerator:
                 if matched is None:
                     # Legacy basename-only inventories: link only when the
                     # basename is unambiguous across the experiment.
-                    candidates = [
-                        m for m in metadata_xml_files if Path(m).name == sidecar_name
-                    ]
+                    candidates = [m for m in metadata_xml_files if Path(m).name == sidecar_name]
                     if len(candidates) == 1:
                         matched = candidates[0]
                 if matched is not None:
-                    data_file["comments"].append(
-                        {"name": "Metadata file", "value": sidecar_name}
-                    )
+                    data_file["comments"].append({"name": "Metadata file", "value": sidecar_name})
                     linked.add(matched)
             leftovers = sorted({m for m in metadata_xml_files if m not in linked})
             if leftovers and assay_comments is not None:
@@ -4881,69 +3457,10 @@ class ISAJsonGenerator:
             List of source material dictionaries
         """
         sources = []
-        # ELN lysate/expression records are E. coli BL21(DE3) work, not a
-        # human cell source (Group-2 defect 11): a shared, honestly-named
-        # source with the organism and the construct panel, and no cell_type.
-        # Group-4 defect S12: the policy is deterministic — lysis records keep
-        # the lysate source, every other recombinant pVV record uses the
-        # expression-host source instead of the "Homo sapiens" default.
-        source_kind = self._eln_source_kind(exp_meta)
-        if source_kind:
-            proteins = sorted(
-                {
-                    str(t)
-                    for t in ((exp_meta.get("factor_values") or {}).get("treatment") or [])
-                    if str(t).lower().startswith("pvv")
-                }
-            )
-            # Group-5 B12: the construct panel is the *treatment* panel, not
-            # the control lysates (44622 is a pVV019 study with pVV023/pVV006
-            # control lysates; 29734's c+/c− lysates are not constructs of the
-            # panel either).
-            non_control = {
-                str(combo.get("treatment"))
-                for combo in (exp_meta.get("factor_combinations") or [])
-                if not combo.get("control_type")
-                and str(combo.get("treatment") or "").lower().startswith("pvv")
-            }
-            if non_control:
-                proteins = sorted(non_control)
-            # One source per construct is not representable in the shared
-            # single-source chain, so a multi-construct lysate is labelled as
-            # such instead of joining the constructs silently (Group-3 defect
-            # S12: 33152 listed five constructs as if they were one lysate).
-            if len(proteins) > 1:
-                construct = "multi-construct E. coli lysate: " + ", ".join(proteins)
-            elif proteins:
-                construct = proteins[0]
-            else:
-                # Group-5 B12: a record whose prose names the construct must
-                # never declare "unassigned construct".
-                construct = self._eln_construct_fallback(exp_meta) or "unassigned construct"
-            return [
-                {
-                    "@id": "#source/1",
-                    "name": (
-                        "Source_E_coli_BL21(DE3)_lysate"
-                        if source_kind == "lysate"
-                        else "Source_E_coli_BL21(DE3)_expression"
-                    ),
-                    "characteristics": [
-                        {
-                            "category": {"@id": "#characteristic_category/organism"},
-                            "value": ONTOLOGY["organism_ecoli"],
-                        },
-                        {
-                            "category": {"@id": "#characteristic_category/construct"},
-                            "value": {
-                                "annotationValue": construct,
-                                "termSource": "OBI",
-                                "termAccession": "http://purl.obolibrary.org/obo/OBI_0000299",
-                            },
-                        },
-                    ],
-                }
-            ]
+        eln_source = exp_meta.get("eln_source")
+        if eln_source:
+            return list(eln_source)
+
         organism_key = f"organism_{exp_meta.get('organism', 'human')}"
         organism_term = ONTOLOGY.get(organism_key, ONTOLOGY["organism_human"])
 
@@ -5019,9 +3536,7 @@ class ISAJsonGenerator:
                 treatment_val = str(combo.get("treatment", ""))
                 if "control" in treatment_val.lower():
                     combo_items = [
-                        (n, v)
-                        for n, v in self._expand_combo_items(combo)
-                        if n != "concentration"
+                        (n, v) for n, v in self._expand_combo_items(combo) if n != "concentration"
                     ]
                 else:
                     combo_items = list(self._expand_combo_items(combo))
@@ -5034,9 +3549,7 @@ class ISAJsonGenerator:
                     }
                     if name == "concentration" or name.endswith("_concentration"):
                         raw = str(value).strip()
-                        multiplier = re.fullmatch(
-                            r"(\d+(?:[.,]\d+)?)\s*x", raw.lower()
-                        )
+                        multiplier = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*x", raw.lower())
                         if multiplier:
                             # A "10 x dil" multiplier is DIMENSIONLESS, not a
                             # 10 µM dose (Group-2 defect 5): keep the "x"
@@ -5047,7 +3560,7 @@ class ISAJsonGenerator:
                         else:
                             # Attach the REAL unit (mM vs µM vs %) to every
                             # concentration-like factor (Fix 2; the ELN domain
-                            # splits `concentration` into protein/eylea/PPEP1
+                            # splits `concentration` into per-agent
                             # concentrations): the rule engine emits glued unit
                             # suffixes ("15mm", "0.015um", "40um") on the value.
                             fv["value"]["unit"] = self._unit_term_for_value(raw)
@@ -5072,18 +3585,17 @@ class ISAJsonGenerator:
                         label_parts.append(str(value))
                     factor_values.append(fv)
                 # Document-level dimensions that describe the record apply to
-                # every condition sample: modifiers ("ohne MBP" AND
-                # "after SEC"), process steps (transformation/expression/
-                # lysis/…) and the buffer excipients named in the final
-                # composition.  They are multi-valued factor entries (one per
-                # value) rather than sample axes.
+                # every condition sample: modifiers, process steps
+                # (transformation/expression/lysis/…) and the buffer
+                # excipients named in the final composition.  They are
+                # multi-valued factor entries (one per value) rather than
+                # sample axes.
                 if exp_meta.get("eln"):
                     declared_values = exp_meta.get("factor_values") or {}
-                    # A sign axis (82064 "+MHPC/-PPEP1") is already per-sample;
+                    # A sign axis (a per-sample sign modifier) is already per-sample;
                     # only records without one inherit the document modifier.
                     merge_modifiers = not any(
-                        "modifier" in item
-                        for item in (exp_meta.get("factor_combinations") or [])
+                        "modifier" in item for item in (exp_meta.get("factor_combinations") or [])
                     )
                     # ``excipient`` is per arm only (Group-3 defect S3): the
                     # buffer recipe lives in a study comment, not on every
@@ -5129,8 +3641,7 @@ class ISAJsonGenerator:
         eln_summary = exp_meta.get("eln") or {}
         if eln_summary:
             treatments = [
-                str(item)
-                for item in (exp_meta.get("factor_values") or {}).get("treatment") or []
+                str(item) for item in (exp_meta.get("factor_values") or {}).get("treatment") or []
             ]
             label_source = "_".join(treatments) or str(eln_summary.get("title") or "")
             fallback_label = re.sub(r"[^0-9A-Za-z]+", "_", label_source).strip("_")[:48]
@@ -5168,9 +3679,7 @@ class ISAJsonGenerator:
                 # lose it just because no condition axis was decoded).
                 if eln_summary:
                     for extra_key in ("modifier", "process_step"):
-                        for extra in (exp_meta.get("factor_values") or {}).get(
-                            extra_key
-                        ) or []:
+                        for extra in (exp_meta.get("factor_values") or {}).get(extra_key) or []:
                             sample.setdefault("factorValues", []).append(
                                 {
                                     "category": {"@id": f"#factor/{extra_key}"},
@@ -5288,7 +3797,7 @@ class ISAJsonGenerator:
                 },
             },
         ]
-        if self._eln_source_kind(exp_meta):
+        if exp_meta.get("eln_source_kind"):
             char_categories.append(
                 {
                     "@id": "#characteristic_category/construct",
@@ -5297,7 +3806,7 @@ class ISAJsonGenerator:
             )
 
         # Every concentration-like factor (the core `concentration` plus the
-        # ELN split factors protein/eylea/PPEP1 concentration) contributes
+        # ELN split per-agent concentration factors) contributes
         # unit categories.
         concentration_values: List[Any] = []
         for factor_name, factor_items in (exp_meta.get("factor_values") or {}).items():
@@ -5306,16 +3815,12 @@ class ISAJsonGenerator:
         unit_categories = [
             ONTOLOGY["micromolar"],
         ]
-        if any(
-            re.search(r"(u|µ)g/ml\s*$", str(v).lower()) for v in concentration_values
-        ):
+        if any(re.search(r"(u|µ)g/ml\s*$", str(v).lower()) for v in concentration_values):
             unit_categories.append(ONTOLOGY["microgram_per_milliliter"])
         # Millimolar unit is needed whenever any concentration was parsed
         # with an mM unit (Fix 2): the rule engine emits glued unit suffixes
         # ("15mm") and the fallback path uses meta["concentration_units"].
-        if any(
-            re.search(r"mm\s*$", str(v).lower()) for v in concentration_values
-        ) or any(
+        if any(re.search(r"mm\s*$", str(v).lower()) for v in concentration_values) or any(
             u == "mM" for u in (exp_meta.get("concentration_units") or {}).values()
         ):
             unit_categories.append(ONTOLOGY["millimolar"])
@@ -5323,9 +3828,7 @@ class ISAJsonGenerator:
         # as a percentage (Fix 3): the rule engine emits a glued "%" suffix
         # (e.g. "68%") for serial dilutions, which must NOT be tagged
         # micromolar.
-        if any(
-            str(v).lower().rstrip().endswith("%") for v in concentration_values
-        ):
+        if any(str(v).lower().rstrip().endswith("%") for v in concentration_values):
             unit_categories.append(ONTOLOGY["percent"])
 
         # Factors (Fix 1): declare the factor names the RULE ENGINE actually
@@ -5397,7 +3900,7 @@ class ISAJsonGenerator:
         # Group-4 defect S8: the generic ``concentration`` factor is the
         # rule-engine output, never a declaration invented from the folder
         # name's ``20uM`` (ELN records split the axis into
-        # protein/eylea/PPEP1/excipient concentrations).
+        # per-agent/excipient concentrations).
         if "concentration" in referenced or (
             exp_meta.get("concentrations") and not exp_meta.get("eln")
         ):
@@ -5751,24 +4254,25 @@ class ISAJsonGenerator:
         vehicle_tokens = ("isopropanol", "dmso", "medium", "pbs", "tot")
         vehicle_files: Dict[str, List[Dict[str, Any]]] = {}
         # ELN attachments are provenance, not experiments: a .pptx/.docx/.xlsx
-        # whose file name happens to contain "PBS" or "VH buffer" is the
-        # vehicle *pre-dilution* recipe, never a Sample_Pbs (Group-3 defect
-        # S6: 33152 "… + Eylea +PBS or VH buffer.pptx").  Only skip them when
+        # whose file name happens to contain a vehicle token is the
+        # vehicle *pre-dilution* recipe, never a Sample_Pbs.  Only skip
+        # them when
         # the record already has condition samples.
         eln_attachment_vehicle_skip = bool(
-            exp_meta
-            and exp_meta.get("eln")
-            and exp_meta.get("factor_combinations")
+            exp_meta and exp_meta.get("eln") and exp_meta.get("factor_combinations")
         )
         for f in remaining:
             name = str(f.get("name", "") or "")
             norm = name.replace("\\", "/")
             if eln_attachment_vehicle_skip:
                 suffix = Path(norm).suffix.lower()
-                if (
-                    norm.startswith("attachments/")
-                    or "/attachments/" in norm
-                ) and suffix in (".pptx", ".docx", ".xlsx", ".xls", ".pdf"):
+                if (norm.startswith("attachments/") or "/attachments/" in norm) and suffix in (
+                    ".pptx",
+                    ".docx",
+                    ".xlsx",
+                    ".xls",
+                    ".pdf",
+                ):
                     continue
             stem = Path(name).stem.lower()
             for vt in vehicle_tokens:
@@ -5825,19 +4329,11 @@ class ISAJsonGenerator:
         # against a dict_values of LISTS, so the membership test was always
         # False and every vehicle file fell through to the "unassigned"
         # re-comment below, overwriting the Sample_<vehicle> attribution.
-        vehicle_names = {
-            vf.get("name", "")
-            for vfiles in vehicle_files.values()
-            for vf in vfiles
-        }
-        remaining = [
-            f for f in remaining if f.get("name", "") not in vehicle_names
-        ]
+        vehicle_names = {vf.get("name", "") for vfiles in vehicle_files.values() for vf in vfiles}
+        remaining = [f for f in remaining if f.get("name", "") not in vehicle_names]
         # ELN document-level attachments are honestly labelled "document"
         # (never "unassigned") and grouped into their own process.
-        document_files = [
-            f for f in remaining if file_owner.get(f.get("name", "")) == "document"
-        ]
+        document_files = [f for f in remaining if file_owner.get(f.get("name", "")) == "document"]
         for f in document_files:
             self._ensure_sample_comment(f, "document")
         if document_files:

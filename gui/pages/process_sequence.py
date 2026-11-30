@@ -482,7 +482,7 @@ class ProcessSequencePage(ScrollablePage):
                 )
             }
         # Check if processSequence is directly in study_data (bare study dict
-        # written by the inv_ukf converter, or an already-extracted study).
+        # written by the converter, or an already-extracted study).
         elif "processSequence" in study_data:
             isa_process_sequence = list(study_data["processSequence"])
             process_sequence_data = {
@@ -555,9 +555,9 @@ class ProcessSequencePage(ScrollablePage):
                 if comment.get("name") == "status":
                     process["status"] = comment.get("value", "")
 
-            # Resolve the protocol reference.  Converted datasets such as
-            # inv_ukf store {"@id": "<protocol name>"} without a "name" key,
-            # so fall back to the @id (never silently blank the protocol).
+            # Resolve the protocol reference.  Converted datasets store
+            # {"@id": "<protocol name>"} without a "name" key, so fall back to
+            # the @id (never silently blank the protocol).
             process["protocol_ref"] = self._resolve_protocol_ref(
                 process.get("executesProtocol"), study_data
             )
@@ -698,17 +698,13 @@ class ProcessSequencePage(ScrollablePage):
                 by_key[key] = process
 
         for assay in study.get("assays", []) or []:
-            assay_label = str(
-                assay.get("name") or assay.get("@id", "").split("#")[-1] or "assay"
-            )
+            assay_label = str(assay.get("name") or assay.get("@id", "").split("#")[-1] or "assay")
             for assay_proc in assay.get("processSequence", []) or []:
                 assay_proc.setdefault("assayContext", assay_label)
                 key = self._process_key(assay_proc)
                 existing = by_key.get(key)
                 if existing is not None:
-                    if self._process_info_count(assay_proc) > self._process_info_count(
-                        existing
-                    ):
+                    if self._process_info_count(assay_proc) > self._process_info_count(existing):
                         isa_processes[isa_processes.index(existing)] = assay_proc
                         by_key[key] = assay_proc
                     else:
@@ -731,7 +727,7 @@ class ProcessSequencePage(ScrollablePage):
         if isinstance(studies, list) and studies:
             study = studies[0]
             if isinstance(study, dict) and isinstance(study.get("protocols"), list):
-                return study["protocols"]
+                return list(study["protocols"])
         return []
 
     @staticmethod
@@ -810,7 +806,7 @@ class ProcessSequencePage(ScrollablePage):
         if not info["name"]:
             return "No protocol reference in the study data"
         type_bits = [bit for bit in (info["type"], info["accession"]) if bit]
-        text = info["name"]
+        text = str(info["name"])
         if type_bits:
             text += " — " + " / ".join(type_bits)
         if info["description"]:
@@ -892,9 +888,7 @@ class ProcessSequencePage(ScrollablePage):
                 continue
             name, kind = self._resolve_reference(reference_id)
             if kind == "data file" or reference_id.startswith("#data/"):
-                linked.append(
-                    (reference_id, name or self._humanize_reference(reference_id))
-                )
+                linked.append((reference_id, name or self._humanize_reference(reference_id)))
         return linked
 
     def _display_process_name(self, process: dict) -> str:
@@ -943,11 +937,7 @@ class ProcessSequencePage(ScrollablePage):
         outputs = process.get("outputs", []) or []
         file_count = len(self._linked_data_file_refs(process))
         defined = bool(
-            process.get("name")
-            or process.get("protocol_ref")
-            or params
-            or inputs
-            or outputs
+            process.get("name") or process.get("protocol_ref") or params or inputs or outputs
         )
         parts = ["Defined" if defined else "Not defined"]
         parts.append(f"{len(params)} parameter(s)")
@@ -1222,9 +1212,7 @@ class ProcessSequencePage(ScrollablePage):
                     material_type = kind
 
                 material_name = (
-                    material_name
-                    or self._humanize_reference(material_id)
-                    or "Unresolved reference"
+                    material_name or self._humanize_reference(material_id) or "Unresolved reference"
                 )
 
                 # Add lock icon if manually assigned

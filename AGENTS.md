@@ -533,3 +533,49 @@ modal-opening buttons via MCP expecting a quick return; rely on
 visual goldens to silence an unexplained diff; commit locally regenerated
 baseline PNGs as the canonical runner set (use the `visual-baselines`
 dispatch job).
+
+## 12. Profiles and plugins (external, never shipped)
+
+The core is **domain-agnostic**: it ships mechanisms plus neutral defaults.
+Every project-specific concept (ELN record layout, condition mining, factor
+semantics, assay vocabulary, naming rules, ontology/schema ids) belongs in an
+**external profile** — a separate, private directory/repository that is never
+committed to core (`*-profile/` is gitignored). Core code, tests, plans and
+docs must stay free of private names;
+[`tests/test_core_is_profile_agnostic.py`](tests/test_core_is_profile_agnostic.py)
+enforces this denylist.
+
+- **Profile layout:** `profile.json`, optional `config/`, `templates/`, and
+  optional Python plugin modules.
+- **`profile.json` `plugins`** (all optional, paths relative to the profile
+  root): `eln_parser`, `eln_conditions`, `eln_semantics`, `rule_helpers`.
+  `ProfileLoader.get_plugin(name)` imports and caches each module (importlib);
+  a missing/malformed plugin logs a warning and falls back to the neutral core
+  implementation.
+- **`profile.json` `schemas`** (optional): `eln_document`,
+  `eln_document_index`, `eln_attachment_ledger`; a missing key returns the
+  caller's neutral default (never raises).
+- **`ProfileLoader`** ([`utils/config_loader.py`](utils/config_loader.py)):
+  config files missing from a profile fall back to the core `config/` with a
+  warning; `strict=True` (CI/production profiles) raises
+  `ProfileConfigError` instead. Config and plugin loads are cached per loader.
+- **Neutral defaults** live in
+  [`utils/batch/eln_defaults.py`](utils/batch/eln_defaults.py) and
+  [`utils/batch/rule_defaults.py`](utils/batch/rule_defaults.py):
+  `folder_name = f"{doc_id}_{slug}"`, `study_id = f"study_{doc_id}"`, generic
+  plate-map conditions, no prose mining, no-op semantics/rule helpers. With
+  **no profile** the GUI and batch pipeline still run; ELN features degrade to
+  generic/no-op behaviour, never a crash.
+- **Selection:** `--profile PATH` on the GUI/batch CLI, `ISA_STEWARD_PROFILE`
+  env var, else the built-in `config/`. Agent boots auto-discover `*-profile/`
+  in the repo root (`discover_profile_dir`, U-05).
+- **Hermetic tests:** core tests use committed neutral fixtures
+  (`tests/batch_processing/fixtures/neutral_eln_*`, `synthetic_profile`) and
+  never read an external profile, `investigations/` or source data. The
+  zero-skip job covers `tests/batch_processing tests/e2e tests/integration`.
+- **Input detection:** generic and profile-optional. `--detect-only [--json]`
+  reports the kind (ResearchSpace ELN archive, experiment folders, ISA-JSON,
+  profile, mixed/empty/unknown); the GUI shows the same one-line label in the
+  batch dialog. Materialize an ELN archive
+  (`python -m utils.batch.eln_archive --archive … --staging …`) before batch
+  conversion.

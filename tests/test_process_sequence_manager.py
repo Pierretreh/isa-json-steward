@@ -682,7 +682,7 @@ class TestLoadProcessSequenceShapes:
         assert [p["name"] for p in manager.get_processes()] == ["List Shape"]
 
     def test_bare_study_dict_with_materials_and_protocols(self):
-        """inv_ukf-style bare study (no ``studies`` wrapper) loads fully."""
+        """A bare study dict (no ``studies`` wrapper) loads fully."""
         study_data = {
             "identifier": "study_E1",
             "materials": {
@@ -690,9 +690,7 @@ class TestLoadProcessSequenceShapes:
                 "samples": [{"@id": "#sample/1", "name": "Sample_One"}],
                 "otherMaterials": [],
             },
-            "protocols": [
-                {"@id": "#protocol/sample collection", "name": "sample collection"}
-            ],
+            "protocols": [{"@id": "#protocol/sample collection", "name": "sample collection"}],
             "processSequence": [
                 {
                     "@id": "#process/sample_collection_1",

@@ -1,0 +1,52 @@
+{
+  "@id": "https://example.org/assays/measurement_assay",
+  "@type": "neutral:MeasurementAssay",
+  "name": "Measurement assay",
+  "description": "Generic measurement readout",
+  "measurementType": {
+    "annotationValue": "measurement",
+    "termSource": "OBI",
+    "termAccession": "http://purl.obolibrary.org/obo/OBI_0000070"
+  },
+  "technologyType": {
+    "annotationValue": "measurement device",
+    "termSource": "OBI"
+  },
+  "technologyPlatform": "plate reader",
+  "parameters": [
+    {
+      "name": "incubation time",
+      "description": "Duration of the measurement incubation",
+      "defaultValue": "",
+      "unit": {
+        "annotationValue": "hour",
+        "termSource": "UO",
+        "termAccession": "http://purl.obolibrary.org/obo/UO_0000032"
+      }
+    },
+    {
+      "name": "incubation temperature",
+      "description": "Temperature during the measurement",
+      "defaultValue": 37,
+      "unit": {
+        "annotationValue": "degree Celsius",
+        "termSource": "UO",
+        "termAccession": "http://purl.obolibrary.org/obo/UO_0000027"
+      }
+    }
+  ],
+  "inputs": [
+    {
+      "name": "sample",
+      "description": "Sample measured",
+      "materialType": "sample"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "measurement data",
+      "description": "Raw measurement output",
+      "materialType": "data"
+    }
+  ]
+}

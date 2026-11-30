@@ -38,6 +38,9 @@ from utils.batch.isa_json_generator import ISAJsonGenerator
 from utils.batch.metadata_extractor import MetadataExtractor
 from utils.batch.validation_layers import DEFAULT_LAYERS, LAYER_NAMES, ValidationEngine
 from utils.batch.validator import DataFileValidator, ISAJsonValidator, MetadataValidator
+from utils.config_loader import get_profile
+from utils.input_detection import detect_input, format_detection
+from utils.profile_binding import write_binding
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -80,19 +83,24 @@ class BatchProcessor:
     def __init__(
         self,
         investigation_id: str = "inv_default",
-        inv_inm_path: Optional[str] = None,
+        reference_investigation: Optional[str] = None,
         templates_root: Optional[str] = None,
         investigation_title: Optional[str] = None,
         investigation_description: Optional[str] = None,
         investigation_partner: Optional[str] = None,
         experiment_pattern: Optional[str] = None,
+        attachment_ledger_schema: Optional[str] = None,
+        bind_profile: bool = False,
     ):
         """
         Initialize the batch processor.
 
         Args:
             investigation_id: Investigation identifier
-            inv_inm_path: Path to inv_inm investigation for material references
+            reference_investigation: Optional reference investigation (a direct
+                ``<investigation_id>.json`` path or the
+                ``<dir>/<investigation_id>/<investigation_id>.json`` layout)
+                whose materials are referenced by the new studies.
             templates_root: Optional assay-templates directory (the active
                 profile's ``templates/assay_templates``). When provided, the
                 classifier and ISA-JSON generator resolve templates from the
@@ -105,14 +113,23 @@ class BatchProcessor:
                 investigation comments (``Partner: …``).
             experiment_pattern: Optional experiment-folder name pattern
                 override, threaded into :class:`FolderScanner` (default: the
-                profile's ``experiment_folder.pattern``, ``^E(\\d+)``).
+                profile's ``experiment_folder.pattern``).
+            attachment_ledger_schema: Optional schema id for the ELN attachment
+                ledger (from the active profile's ``schemas`` block).  Resolved
+                by the caller on the main thread; neutral when omitted.
+            bind_profile: When *True*, write the active profile identity into
+                the generated investigation JSON (``"profile"`` block).  Off by
+                default so re-runs and behaviour-preserving conversions stay
+                byte-identical; enable it explicitly (CLI ``--bind-profile``)
+                for new data that should record its owning profile.
         """
         self.investigation_id = investigation_id
-        self.inv_inm_path = inv_inm_path
+        self.reference_investigation = reference_investigation
         self.investigation_title = investigation_title
         self.investigation_description = investigation_description
         self.investigation_partner = investigation_partner
         self.experiment_pattern = experiment_pattern
+        self.bind_profile = bind_profile
         self.logger = logging.getLogger(__name__)
 
         # Initialize components
@@ -122,7 +139,11 @@ class BatchProcessor:
         self.metadata_extractor = MetadataExtractor()
         self.format_converter = FormatConverter()
         self.isa_generator = ISAJsonGenerator(template_root)
-        self.file_organizer = FileOrganizer(investigation_id)
+        self.file_organizer = FileOrganizer(
+            investigation_id,
+            attachment_ledger_schema=attachment_ledger_schema
+            or "isa-steward/eln-attachment-ledger/1",
+        )
         self.isa_validator = ISAJsonValidator()
         self.file_validator = DataFileValidator()
         self.metadata_validator = MetadataValidator()
@@ -291,8 +312,7 @@ class BatchProcessor:
                     self.investigation_title or f"{self.investigation_id} Investigation"
                 ),
                 investigation_description=(
-                    self.investigation_description
-                    or f"Investigation for {self.investigation_id}"
+                    self.investigation_description or f"Investigation for {self.investigation_id}"
                 ),
             )
 
@@ -312,17 +332,24 @@ class BatchProcessor:
             self.logger.info("Step 6: Organizing files")
             self.logger.info("=" * 60)
 
-            # Add material references if inv_inm path provided
-            if self.inv_inm_path:
+            # Add material references if a reference investigation was provided
+            if self.reference_investigation:
                 investigation_dict = self.file_organizer.create_material_references(
-                    investigation_dict, self.inv_inm_path
+                    investigation_dict, self.reference_investigation
                 )
-                result.info.append("Added material references from inv_inm")
+                result.info.append("Added material references from the reference investigation")
 
             # Build full study dicts for file organization and saving
             full_studies = [self.isa_generator._study_to_dict(s) for s in investigation.studies]
             full_investigation_dict = dict(investigation_dict)
             full_investigation_dict["studies"] = full_studies
+
+            # Opt-in profile binding: record the active profile identity on
+            # the investigation JSON.  Never written by default so existing
+            # behaviour (and the real-conversion byte diff) is unchanged.
+            if self.bind_profile:
+                write_binding(full_investigation_dict, get_profile().get_profile_identity())
+                result.info.append("Bound investigation to the active profile")
 
             # Organize files: saves lightweight investigation JSON, per-study JSONs,
             # and copies original/converted files into study subfolders
@@ -457,9 +484,7 @@ class BatchProcessor:
             if inv_root not in inv_out.parents:
                 linked = dm.register_investigation_link(self.investigation_id, str(inv_out))
                 if linked is not None:
-                    result.info.append(
-                        f"Registered investigation link: {linked}"
-                    )
+                    result.info.append(f"Registered investigation link: {linked}")
         except Exception as e:  # noqa: BLE001 - link registration must never break the run
             result.warnings.append(f"Could not register investigation link: {e}")
 
@@ -716,9 +741,7 @@ class BatchProcessor:
             # mistaken for the investigation's totals).
             "run_scope": "incremental",
             "run_study_ids": run_study_ids,
-            "cumulative": self._cumulative_totals(
-                Path(output_dir) / self.investigation_id
-            ),
+            "cumulative": self._cumulative_totals(Path(output_dir) / self.investigation_id),
             "summary": {
                 "total_experiments": result.total_experiments,
                 "successful_experiments": result.successful_experiments,
@@ -739,12 +762,52 @@ class BatchProcessor:
         # skipped — backward compatible with existing report consumers).
         if result.validation_report is not None:
             report["validation"] = result.validation_report
+            # Compact counts + warning samples, so a warning-only layer (e.g. a
+            # ``template`` layer that checked N assays and raised M warnings)
+            # is visible at a glance instead of reading as an empty pass.
+            report["validation_summary"] = self._validation_summary(result.validation_report)
 
         report_path = Path(output_dir) / "processing_report.json"
         with open(report_path, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2)
 
         self.logger.info(f"Saved processing report to {report_path}")
+
+    @staticmethod
+    def _validation_summary(validation_report: Dict[str, Any]) -> Dict[str, Any]:
+        """Compact per-layer counts + warning samples for ``processing_report.json``.
+
+        The full ``validation`` block keeps every warning line (auditability);
+        this summary surfaces *how much was checked* and *what was found* —
+        counts plus the first 10 warning lines per layer, and the layer's own
+        ``details`` (e.g. ``assays_checked`` for the template layer).
+        """
+        summary: Dict[str, Any] = {
+            "passed": validation_report.get("passed"),
+            "skipped_layers": list(validation_report.get("skipped_layers") or []),
+            "layers": [],
+            "error_total": 0,
+            "warning_total": 0,
+        }
+        for layer in validation_report.get("layers") or []:
+            if not isinstance(layer, dict):
+                continue
+            warnings = list(layer.get("warnings") or [])
+            errors = list(layer.get("errors") or [])
+            summary["layers"].append(
+                {
+                    "layer": layer.get("layer"),
+                    "status": layer.get("status"),
+                    "blocking": layer.get("blocking"),
+                    "errors": len(errors),
+                    "warnings": len(warnings),
+                    "warning_samples": warnings[:10],
+                    "details": dict(layer.get("details") or {}),
+                }
+            )
+            summary["error_total"] += len(errors)
+            summary["warning_total"] += len(warnings)
+        return summary
 
     @staticmethod
     def _cumulative_totals(investigation_dir: Path) -> Dict[str, Any]:
@@ -771,9 +834,7 @@ class BatchProcessor:
             study_id = str(study.get("identifier") or study_file.parent.name)
             totals["study_ids"].append(study_id)
             totals["studies"] += 1
-            totals["samples"] += len(
-                (study.get("materials") or {}).get("samples") or []
-            )
+            totals["samples"] += len((study.get("materials") or {}).get("samples") or [])
             totals["assays"] += len(study.get("assays") or [])
             for assay in study.get("assays") or []:
                 totals["data_files"] += len(assay.get("dataFiles") or [])
@@ -784,9 +845,7 @@ class BatchProcessor:
                         ledger_data = json.load(handle)
                 except (OSError, json.JSONDecodeError):
                     ledger_data = {}
-                totals["attachments_copied"] += len(
-                    ledger_data.get("copied") or []
-                )
+                totals["attachments_copied"] += len(ledger_data.get("copied") or [])
         return totals
 
     def _log_summary(self, result: BatchProcessingResult):
@@ -846,8 +905,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output-dir",
-        required=True,
-        help="Output directory for the processed investigation",
+        default=None,
+        help=(
+            "Output directory for the processed investigation (required unless "
+            "--detect-only is used)"
+        ),
     )
     parser.add_argument(
         "--profile",
@@ -883,14 +945,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="REGEX",
         help=(
             "Experiment-folder name regex override (default: the profile's "
-            "experiment_folder.pattern, e.g. ^E(\\d+)). Use ^(INM\\d+) for "
-            "materialized ELN record folders."
+            "experiment_folder.pattern, e.g. ^E(\\d+))."
         ),
     )
     parser.add_argument(
-        "--inv-inm-path",
+        "--reference-investigation",
         default=None,
-        help="Optional path to an existing investigation for material references",
+        help=(
+            "Optional reference investigation for material references: a direct "
+            "investigation JSON path or <dir>/<investigation_id>/"
+            "<investigation_id>.json."
+        ),
     )
     parser.add_argument(
         "--skip-conversion",
@@ -940,6 +1005,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "gracefully when the network/OLS is unavailable."
         ),
     )
+    parser.add_argument(
+        "--bind-profile",
+        action="store_true",
+        help=(
+            "Write the active profile identity into the generated investigation "
+            "JSON ('profile' block). Off by default to keep conversions and "
+            "re-runs byte-identical."
+        ),
+    )
+    parser.add_argument(
+        "--detect-only",
+        action="store_true",
+        help=(
+            "Inspect --data-root and report what kind of input it is, then exit "
+            "without running the pipeline."
+        ),
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="With --detect-only, print the detection result as JSON instead of text",
+    )
     return parser
 
 
@@ -974,7 +1061,9 @@ def _harden_console_streams() -> None:
     """
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
+            reconfigure = getattr(stream, "reconfigure", None)
+            if reconfigure is not None:
+                reconfigure(encoding="utf-8", errors="replace")
         except Exception:  # noqa: BLE001 - reconfigure is optional hardening
             pass
 
@@ -994,6 +1083,32 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # DEFECT-2 hardening: keep banner prints from crashing on cp1252 consoles.
     _harden_console_streams()
+
+    # --detect-only: report the input kind and exit before touching the pipeline.
+    if args.json and not args.detect_only:
+        print("--json requires --detect-only.", file=sys.stderr)
+        return 2
+    if args.detect_only:
+        detection_profile = None
+        try:
+            if args.profile:
+                detection_profile = set_profile(args.profile)
+                detection_profile.profile  # force resolution / validation
+            else:
+                detection_profile = get_profile()
+        except Exception as exc:  # noqa: BLE001 - detection works without a profile
+            print(f"Profile warning: {exc}", file=sys.stderr)
+            detection_profile = None
+        detection = detect_input(args.data_root, profile=detection_profile)
+        if args.json:
+            print(json.dumps(detection.to_dict(), indent=2))
+        else:
+            print(_console_safe(format_detection(detection, verbose=True)))
+        return 0
+
+    if not args.output_dir:
+        print("--output-dir is required unless --detect-only is used.", file=sys.stderr)
+        return 1
 
     # Activate the profile (defaults to the built-in profile when omitted).
     profile = set_profile(args.profile) if args.profile else get_profile()
@@ -1032,13 +1147,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Validation layers:  {args.validation_layers}")
     if args.enable_ols:
         print("Enable OLS (opt):   True (optional, network-dependent)")
-    if args.inv_inm_path:
-        print(f"inv_inm path:       {args.inv_inm_path}")
+    if args.reference_investigation:
+        print(f"Reference inv.:     {args.reference_investigation}")
     if args.folders:
         print(f"Folders:            {', '.join(args.folders)}")
     if args.exclude_folders:
         print(f"Exclude folders:    {', '.join(args.exclude_folders)}")
     print("=" * 60)
+    print()
+
+    # Input detection: one concise line (plus warnings) before the pipeline.
+    detection = detect_input(args.data_root, profile=profile)
+    print("Input detection:    " + _console_safe(detection.message))
+    for warning in detection.warnings:
+        print("  Warning:          " + _console_safe(warning))
+    if detection.kind == "researchspace_eln":
+        print(
+            "  WARNING:          ResearchSpace ELN archive detected - materialize it "
+            "with `python -m utils.batch.eln_archive` before batch conversion."
+        )
     print()
 
     # GAP-3 pre-flight: resolve the folder selection BEFORE any stage runs so
@@ -1077,12 +1204,16 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     processor = BatchProcessor(
         investigation_id=inv_id,
-        inv_inm_path=args.inv_inm_path,
+        reference_investigation=args.reference_investigation,
         templates_root=templates_root,
         investigation_title=args.investigation_title,
         investigation_description=args.investigation_description,
         investigation_partner=args.partner,
         experiment_pattern=experiment_pattern,
+        attachment_ledger_schema=profile.get_schema(
+            "eln_attachment_ledger", "isa-steward/eln-attachment-ledger/1"
+        ),
+        bind_profile=args.bind_profile,
     )
 
     # Parse and validate the optional layer selection (argparse error on unknown names).

@@ -238,9 +238,7 @@ class ISAJsonValidator:
         # studyFactors.  Previously samples referenced "#factor/treatment"
         # (rule-engine key) while studyFactors declared
         # "#factor/treatment_compound", leaving dangling factor references.
-        declared_factors = {
-            f.get("@id", "") for f in full_study.get("studyFactors", [])
-        }
+        declared_factors = {f.get("@id", "") for f in full_study.get("studyFactors", [])}
         for sample in materials.get("samples", []) if isinstance(materials, dict) else []:
             if not isinstance(sample, dict):
                 continue
@@ -465,9 +463,7 @@ class DataFileValidator:
 
         return result, file_results
 
-    def _resolve_full_study(
-        self, study: Dict[str, Any], investigation_dir: Path
-    ) -> Dict[str, Any]:
+    def _resolve_full_study(self, study: Dict[str, Any], investigation_dir: Path) -> Dict[str, Any]:
         """Resolve a lightweight study reference to ``studies/<id>/study.json``.
 
         Mirrors :meth:`ISAJsonValidator._resolve_full_study`: a stub without

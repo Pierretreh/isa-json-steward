@@ -14,7 +14,7 @@ root) **on the main thread** before starting the worker, and never calls
 import re
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QUrl, pyqtSlot
+from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSlot
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -35,9 +35,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from utils.input_detection import detect_input, format_detection
+
 from ..agent_tools.ids import set_test_id
 from ..batch_runner import BatchConfig, BatchWorker
-from ..widgets.common import ActionButton, InfoCard, PrimaryButton, SectionHeader
+from ..widgets.common import ActionButton, InfoCard, PrimaryButton, SectionHeader, set_ui_role
 
 # Matches the per-experiment classification line produced by
 # BatchProcessor._classify_experiments() (D4), e.g.
@@ -102,6 +104,8 @@ class BatchProcessingDialog(QDialog):
         self.worker: BatchWorker | None = None
         self._result = None
         self._report_path: str | None = None
+        # Monotonic token used to drop stale debounced detection callbacks.
+        self._detection_token = 0
         self._setup_ui()
 
     # ------------------------------------------------------------------
@@ -139,6 +143,25 @@ class BatchProcessingDialog(QDialog):
         data_root_row.addWidget(browse_data_btn)
         form.addRow("Data root", data_root_row)
 
+        # Automatic "what kind of folder is this?" feedback (bounded, read-only
+        # detection; see utils.input_detection).  Placed beside the picker and
+        # never blocks: unknown/invalid paths get a neutral message.
+        self.detection_label = QLabel(
+            "Select a data root folder to see what kind of input it contains."
+        )
+        set_test_id(
+            self.detection_label,
+            "dialog.batchProcessing.detectionLabel",
+            accessible_name="Detected input kind",
+        )
+        self.detection_label.setWordWrap(True)
+        # Plain text: detection text can contain angle brackets (e.g. <dir>).
+        self.detection_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.detection_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        set_ui_role(self.detection_label, "muted")
+        self.detection_label.setStyleSheet("padding: 2px;")
+        form.addRow("", self.detection_label)
+
         self.output_dir_edit = QLineEdit()
         set_test_id(
             self.output_dir_edit,
@@ -168,14 +191,17 @@ class BatchProcessingDialog(QDialog):
         self.investigation_id_edit.setPlaceholderText("e.g. inv_default")
         form.addRow("Investigation ID", self.investigation_id_edit)
 
-        self.inv_inm_edit = QLineEdit()
+        self.reference_investigation_edit = QLineEdit()
         set_test_id(
-            self.inv_inm_edit,
-            "dialog.batchProcessing.invInmField",
-            accessible_name="inv_inm path",
+            self.reference_investigation_edit,
+            "dialog.batchProcessing.referenceInvestigationField",
+            accessible_name="Reference investigation",
         )
-        self.inv_inm_edit.setPlaceholderText("Optional: path to inv_inm for material references")
-        form.addRow("inv_inm path", self.inv_inm_edit)
+        self.reference_investigation_edit.setPlaceholderText(
+            "Optional: investigation JSON path or "
+            "<dir>/<investigation_id>/<investigation_id>.json"
+        )
+        form.addRow("Reference investigation", self.reference_investigation_edit)
 
         self.skip_conversion_check = QCheckBox("Skip file format conversion (stage 4)")
         set_test_id(
@@ -195,6 +221,26 @@ class BatchProcessingDialog(QDialog):
         self.skip_validation_check.setChecked(True)
         self.skip_validation_check.toggled.connect(self._on_skip_validation_toggled)
         form.addRow("Options", self.skip_validation_check)
+
+        self.bind_profile_check = QCheckBox("Bind investigation to active profile")
+        set_test_id(
+            self.bind_profile_check,
+            "dialog.batchProcessing.bindProfileCheck",
+            accessible_name="Bind investigation to active profile",
+        )
+        self.bind_profile_check.setAccessibleDescription(
+            "Record the active profile identity in the investigation JSON (provenance only)"
+        )
+        self.bind_profile_check.setChecked(False)
+        self.bind_profile_check.setToolTip(
+            "Provenance, not enforcement: writes the active profile id/name/"
+            "namespace/version into the generated investigation JSON so a later "
+            "session can tell which profile produced it.\n\n"
+            "Off by default. It never changes study output and does not restrict "
+            "which profile may open the data. Re-runs without it stay "
+            "byte-identical to previous conversions."
+        )
+        form.addRow("Options", self.bind_profile_check)
 
         layout.addLayout(form)
 
@@ -292,6 +338,11 @@ class BatchProcessingDialog(QDialog):
 
         actions.addStretch()
         layout.addLayout(actions)
+
+        # Detection follows the data-root field, debounced so typing a path
+        # never triggers a scan per keystroke; also runs on dialog open.
+        self.data_root_edit.textChanged.connect(self._schedule_detection)
+        self._refresh_detection()
 
         self.error_label = QLabel("")
         self.error_label.setStyleSheet("color: #c0392b; padding: 2px;")
@@ -399,6 +450,21 @@ class BatchProcessingDialog(QDialog):
         except Exception:
             return "templates/assay_templates"
 
+    def _attachment_ledger_schema(self) -> str:
+        """Resolve the active profile's ELN attachment-ledger schema id."""
+        try:
+            from utils.config_loader import get_profile
+
+            return (
+                get_profile().get_schema(
+                    "eln_attachment_ledger",
+                    "isa-steward/eln-attachment-ledger/1",
+                )
+                or "isa-steward/eln-attachment-ledger/1"
+            )
+        except Exception:
+            return "isa-steward/eln-attachment-ledger/1"
+
     def _browse_data_root(self) -> None:
         path = QFileDialog.getExistingDirectory(
             self, "Select Data Root", self.data_root_edit.text() or "."
@@ -412,6 +478,88 @@ class BatchProcessingDialog(QDialog):
         )
         if path:
             self.output_dir_edit.setText(path)
+
+    # ------------------------------------------------------------------
+    # Input detection (automatic feedback for the data-root picker)
+    # ------------------------------------------------------------------
+
+    #: QSS ``uiRole`` used per detected kind (theme-aware, no new objectNames).
+    _DETECTION_ROLES = {
+        "experiment_folders": "success",
+        "investigation": "success",
+        "researchspace_eln": "warning",
+        "mixed": "warning",
+        "unknown": "warning",
+        "not_found": "warning",
+        "profile": "muted",
+        "empty": "muted",
+    }
+
+    def _schedule_detection(self, _text: str = "") -> None:
+        """Debounce detection so a path is not scanned on every keystroke."""
+        self._detection_token += 1
+        token = self._detection_token
+        QTimer.singleShot(250, lambda: self._refresh_detection(token))
+
+    def _refresh_detection(self, token: int | None = None) -> None:
+        """Run the bounded input detector and render its result.
+
+        Args:
+            token: Debounce token; a callback whose token is stale (a newer
+                keystroke arrived) is dropped.
+        """
+        if token is not None and token != self._detection_token:
+            return
+        try:
+            from PyQt6 import sip
+
+            if sip.isdeleted(self) or sip.isdeleted(self.data_root_edit):
+                return
+        except ImportError:  # pragma: no cover - PyQt6 always ships sip
+            pass
+
+        text = self.data_root_edit.text().strip()
+        if not text:
+            self._set_detection_message(
+                "Select a data root folder to see what kind of input it contains.",
+                "",
+                "muted",
+            )
+            return
+
+        profile = None
+        try:
+            from utils.config_loader import get_profile
+
+            profile = get_profile()
+        except Exception:  # noqa: BLE001 - detection must work without a profile
+            profile = None
+
+        try:
+            detection = detect_input(text, profile=profile)
+        except Exception as exc:  # noqa: BLE001 - never crash the dialog
+            self._set_detection_message(
+                f"Could not inspect this folder: {exc}",
+                "",
+                "warning",
+            )
+            return
+
+        # One-line detection plus the recommended next step (the full details
+        # and counts live in the tooltip).
+        text = detection.message
+        if detection.recommended_action:
+            text = f"{text} {detection.recommended_action}"
+        tooltip = format_detection(detection, verbose=True)
+        role = self._DETECTION_ROLES.get(detection.kind, "muted")
+        self._set_detection_message(text, tooltip, role)
+
+    def _set_detection_message(self, text: str, tooltip: str, role: str) -> None:
+        """Apply *text*/*tooltip* to the detection label with a theme-aware role."""
+        self.detection_label.setText(text)
+        self.detection_label.setToolTip(tooltip)
+        self.detection_label.setAccessibleDescription(tooltip or text)
+        set_ui_role(self.detection_label, role)
 
     def _sync_layer_check_states(self) -> None:
         """Enable/disable the layer checkboxes based on the skip-validation state."""
@@ -431,9 +579,10 @@ class BatchProcessingDialog(QDialog):
             self.data_root_edit,
             self.output_dir_edit,
             self.investigation_id_edit,
-            self.inv_inm_edit,
+            self.reference_investigation_edit,
             self.skip_conversion_check,
             self.skip_validation_check,
+            self.bind_profile_check,
             self.ols_check,
             self.start_btn,
         ):
@@ -481,9 +630,11 @@ class BatchProcessingDialog(QDialog):
             output_dir=output_dir,
             investigation_id=investigation_id,
             templates_root=self._templates_root(),
-            inv_inm_path=self.inv_inm_edit.text().strip(),
+            reference_investigation=self.reference_investigation_edit.text().strip(),
+            attachment_ledger_schema=self._attachment_ledger_schema(),
             skip_conversion=self.skip_conversion_check.isChecked(),
             skip_validation=self.skip_validation_check.isChecked(),
+            bind_profile=self.bind_profile_check.isChecked(),
             validation_layers=",".join(selected),
             enable_ols=self.ols_check.isChecked(),
         )

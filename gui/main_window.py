@@ -34,6 +34,7 @@ from utils.constants import UIConstants  # noqa: E402
 from utils.directory_manager import DirectoryManager  # noqa: E402
 from utils.logging_config import get_logger  # noqa: E402
 from utils.ontology_manager import OntologyManager  # noqa: E402
+from utils.profile_binding import ProfileBinding, binding_matches, read_binding  # noqa: E402
 from utils.template_index import generate_template_index, write_template_index  # noqa: E402
 
 logger = get_logger(__name__)
@@ -52,6 +53,12 @@ class MainWindow(QMainWindow):
         self.current_investigation: Optional[str] = None
         self.current_study: Optional[str] = None
         self.study_data: Optional[Dict[str, Any]] = None
+        #: Binding block read from the open investigation JSON (``None`` =
+        #: unbound/legacy).  Tracked so switching investigation can restore
+        #: editable mode after a profile-mismatch read-only session.
+        self.current_investigation_binding: Optional[ProfileBinding] = None
+        #: Read-only (profile-mismatch) mode; see :meth:`set_read_only`.
+        self.read_only: bool = False
 
         # Page mapping
         self.pages: Dict[str, BasePage] = {}
@@ -110,6 +117,7 @@ class MainWindow(QMainWindow):
         # Status bar
         self.status_bar = StatusBar()
         self.setStatusBar(self.status_bar)
+        self.status_bar.set_active_profile(get_profile().get_profile_identity())
 
         set_test_id(self, "window.main", accessible_name="ISA-JSON Data Steward")
 
@@ -193,7 +201,9 @@ class MainWindow(QMainWindow):
         return self.dm.base_path / "templates"
 
     def _auto_save(self):
-        """Auto-save current page data."""
+        """Auto-save current page data (never while read-only)."""
+        if self.read_only:
+            return
         current_page = self.content_stack.currentWidget()
         if current_page and self.current_study:
             try:
@@ -262,9 +272,11 @@ class MainWindow(QMainWindow):
         # Stop auto-save timer
         self.auto_save_timer.stop()
 
-        # Save current page data
+        # Save current page data.  A read-only session (profile mismatch)
+        # must never write: skip both validation and save_data() so closing
+        # cannot rewrite data the user was only allowed to view.
         current_page = self.content_stack.currentWidget()
-        if current_page:
+        if current_page and not self.read_only:
             is_valid, errors = current_page.validate_data()
             if not is_valid:
                 reply = QMessageBox.question(
@@ -290,11 +302,55 @@ class MainWindow(QMainWindow):
 
         event.accept()
 
+    def set_read_only(self, read_only: bool) -> None:
+        """Apply read-only mode to every page and the auto-save timer.
+
+        Used by the investigation profile-mismatch flow: choosing
+        "Read-only" disables Save/Add/Delete/Validate on all pages and stops
+        the auto-save timer; "Continue anyway" (or opening a matching/
+        unbound investigation) restores editing and restarts auto-save.
+        """
+        read_only = bool(read_only)
+        self.read_only = read_only
+        for page in self.pages.values():
+            page.set_read_only(read_only)
+        if read_only:
+            self.auto_save_timer.stop()
+            self.status_bar.show_message("Read-only mode: Save/Delete/Add disabled")
+        else:
+            self.setup_auto_save()
+            self.status_bar.show_message("Editing enabled")
+
+    def _read_investigation_binding(
+        self, investigation_id: Optional[str]
+    ) -> Optional[ProfileBinding]:
+        """Return the binding of *investigation_id*'s JSON (``None`` if unbound)."""
+        if not investigation_id:
+            return None
+        try:
+            inv_path = self.dm.get_investigation_path(investigation_id)
+        except Exception:  # invalid id -> treat as unbound
+            return None
+        return read_binding(inv_path / f"{investigation_id}.json")
+
     def set_investigation(self, investigation_id: str):
         """Set the current investigation."""
         self.current_investigation = investigation_id
         self.app.set_current_investigation(investigation_id)
         self.status_bar.set_investigation(investigation_id)
+
+        # Track the binding so switching back to a matching/unbound
+        # investigation restores editable mode.  A mismatched binding keeps
+        # the current mode: the Studies page's mismatch helper decides
+        # read-only vs "Continue anyway".
+        from utils.config_loader import get_profile
+
+        self.current_investigation_binding = self._read_investigation_binding(investigation_id)
+        identity = get_profile().get_profile_identity()
+        if self.current_investigation_binding is None or binding_matches(
+            self.current_investigation_binding, identity
+        ):
+            self.set_read_only(False)
 
         # Update all pages
         for page in self.pages.values():

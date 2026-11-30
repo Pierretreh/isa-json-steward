@@ -10,8 +10,10 @@ from pathlib import Path
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
+    QComboBox,
     QFrame,
     QGridLayout,
+    QHBoxLayout,
     QHeaderView,
     QLabel,
     QMessageBox,
@@ -29,8 +31,33 @@ from ..widgets.common import ActionButton, DangerButton, PrimaryButton, SectionH
 from .base_page import ScrollablePage
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+from utils.config_loader import get_profile  # noqa: E402
 from utils.isa_json_exporter import ISAJsonExporter  # noqa: E402
 from utils.isa_json_preview_helpers import ISAJsonPreviewHelper  # noqa: E402
+from utils.profile_binding import (  # noqa: E402
+    binding_matches,
+    describe_binding,
+    read_binding,
+    write_binding,
+)
+
+#: QSettings key for the persisted profile filter (U-profile-binding).
+PROFILE_FILTER_SETTING = "studies/profile_filter"
+
+#: Filter combo entries (display strings double as the persisted values).
+FILTER_ALL = "All"
+FILTER_THIS_PROFILE = "This profile"
+FILTER_UNBOUND = "Unbound"
+
+#: Binding categories used by the tree/filter/detail code.
+CATEGORY_BOUND = "bound"
+CATEGORY_UNBOUND = "unbound"
+CATEGORY_MISMATCH = "mismatch"
+
+#: Profile-mismatch choices returned by :meth:`StudiesPage.resolve_profile_mismatch`.
+MISMATCH_READ_ONLY = "read-only"
+MISMATCH_CONTINUE = "continue"
+MISMATCH_SWITCH = "switch"
 
 
 class StudiesPage(ScrollablePage):
@@ -41,12 +68,39 @@ class StudiesPage(ScrollablePage):
         self.main_window = main_window
         self.preview_helper = None
         self._study_data_cache = {}  # Cache study data by (inv_id, study_id)
+        #: Binding block per investigation id (``None`` = unbound/legacy).
+        self._binding_by_investigation: dict = {}
         self.setup_studies_ui()
 
     def setup_studies_ui(self):
         """Set up the studies UI."""
         # Header
         self.add_widget(SectionHeader("Investigations and Studies"))
+
+        # Profile filter (bound to the active profile / unbound legacy data)
+        filter_layout = QHBoxLayout()
+        filter_label = QLabel("Profile filter:")
+        filter_label.setStyleSheet("font-weight: 500;")
+        filter_layout.addWidget(filter_label)
+
+        self.profile_filter_combo = QComboBox()
+        set_test_id(
+            self.profile_filter_combo,
+            "page.studies.profileFilterCombo",
+            accessible_name="Profile filter",
+        )
+        self.profile_filter_combo.setAccessibleDescription(
+            "Filter investigations by their profile binding"
+        )
+        self.profile_filter_combo.addItems([FILTER_ALL, FILTER_THIS_PROFILE, FILTER_UNBOUND])
+        self.profile_filter_combo.setToolTip(
+            "All: every investigation; This profile: bound to the active profile; "
+            "Unbound: legacy investigations without a profile binding"
+        )
+        self.profile_filter_combo.currentTextChanged.connect(self._on_profile_filter_changed)
+        filter_layout.addWidget(self.profile_filter_combo)
+        filter_layout.addStretch()
+        self.add_layout(filter_layout)
 
         # Main splitter: tree (left) + details (right)
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -59,7 +113,7 @@ class StudiesPage(ScrollablePage):
         self.tree = QTreeWidget()
         set_test_id(self.tree, "page.studies.studiesTree", accessible_name="Studies tree")
         self.tree.setAccessibleDescription("Investigations and their studies")
-        self.tree.setHeaderLabels(["Name", "Type", "ID"])
+        self.tree.setHeaderLabels(["Name", "Type", "ID", "Profile"])
         self.tree.setAlternatingRowColors(True)
         self.tree.setMinimumHeight(400)
 
@@ -89,10 +143,12 @@ class StudiesPage(ScrollablePage):
         header = self.tree.header()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         header.setStretchLastSection(False)
-        header.resizeSection(0, 260)  # Name
-        header.resizeSection(1, 120)  # Type
+        header.resizeSection(0, 220)  # Name
+        header.resizeSection(1, 110)  # Type
+        header.resizeSection(2, 120)  # ID
         header.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.tree.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -128,6 +184,25 @@ class StudiesPage(ScrollablePage):
             "<span>Select an investigation or study to view details</span>"
         )
         details_layout.addWidget(self.details_browser)
+
+        # Bind action: shown only for unbound (legacy) or mismatched
+        # investigations.  Never auto-rewrites -- the click asks first.
+        self.bind_profile_btn = PrimaryButton("Bind to active profile")
+        set_test_id(
+            self.bind_profile_btn,
+            "page.studies.bindProfileButton",
+            accessible_name="Bind to active profile",
+        )
+        self.bind_profile_btn.setAccessibleDescription(
+            "Write the active profile identity into this investigation's JSON"
+        )
+        self.bind_profile_btn.setToolTip(
+            "Record the active profile as this investigation's owner. "
+            "Only an explicit click writes the binding."
+        )
+        self.bind_profile_btn.clicked.connect(self._on_bind_profile)
+        self.bind_profile_btn.hide()
+        details_layout.addWidget(self.bind_profile_btn)
 
         right_layout.addWidget(details_group)
 
@@ -194,16 +269,119 @@ class StudiesPage(ScrollablePage):
         # Load data
         self.refresh()
 
+    # ------------------------------------------------------------------
+    # Profile binding helpers
+    # ------------------------------------------------------------------
+
+    def _active_identity(self):
+        """Return the active profile identity (main thread)."""
+        return get_profile().get_profile_identity()
+
+    def _classify_binding(self, binding, identity=None) -> str:
+        """Classify *binding* as bound/unbound/mismatch against the identity."""
+        identity = identity if identity is not None else self._active_identity()
+        if binding is None:
+            return CATEGORY_UNBOUND
+        if binding_matches(binding, identity):
+            return CATEGORY_BOUND
+        return CATEGORY_MISMATCH
+
+    def _binding_column_text(self, binding, identity=None) -> str:
+        """Return the tree Profile-column text for *binding*."""
+        category = self._classify_binding(binding, identity)
+        if category == CATEGORY_BOUND:
+            return "This profile"
+        if category == CATEGORY_UNBOUND:
+            return "Unbound (legacy)"
+        label = getattr(binding, "name", "") or getattr(binding, "id", "") or "other"
+        return f"Other profile: {label}"
+
+    def _read_binding_for(self, inv_id: str):
+        """Read the binding block of *inv_id*'s JSON (``None`` if unbound)."""
+        try:
+            inv_path = self.main_window.get_directory_manager().get_investigation_path(inv_id)
+        except Exception:  # invalid id -> treat as unbound
+            return None
+        return read_binding(inv_path / f"{inv_id}.json")
+
+    # ------------------------------------------------------------------
+    # Profile filter
+    # ------------------------------------------------------------------
+
+    def _saved_filter(self) -> str:
+        """Return the persisted filter value (validated, defaults to ``All``)."""
+        settings = getattr(getattr(self.main_window, "app", None), "settings", None)
+        if settings is None:
+            return FILTER_ALL
+        value = settings.value(PROFILE_FILTER_SETTING, FILTER_ALL, str)
+        value = str(value) if value is not None else FILTER_ALL
+        if value not in (FILTER_ALL, FILTER_THIS_PROFILE, FILTER_UNBOUND):
+            return FILTER_ALL
+        return value
+
+    def _restore_filter_combo(self) -> None:
+        """Restore the filter combo from QSettings without re-triggering refresh."""
+        saved = self._saved_filter()
+        self.profile_filter_combo.blockSignals(True)
+        try:
+            self.profile_filter_combo.setCurrentText(saved)
+        finally:
+            self.profile_filter_combo.blockSignals(False)
+
+    def _on_profile_filter_changed(self, text: str) -> None:
+        """Persist the chosen filter and rebuild the tree."""
+        settings = getattr(getattr(self.main_window, "app", None), "settings", None)
+        if settings is not None:
+            settings.setValue(PROFILE_FILTER_SETTING, text)
+        self.refresh()
+
+    def _filter_allows(self, category: str) -> bool:
+        """Whether an investigation of *category* passes the current filter."""
+        current = self.profile_filter_combo.currentText()
+        if current == FILTER_THIS_PROFILE:
+            return category == CATEGORY_BOUND
+        if current == FILTER_UNBOUND:
+            return category == CATEGORY_UNBOUND
+        return True
+
     def _update_action_states(self):
         """Enable/disable action buttons per current selection (U-11).
 
         The QMessageBox guard in ``_on_delete`` stays as a defensive
-        fallback but is unreachable through the normal click path.
+        fallback but is unreachable through the normal click path.  Delete
+        stays disabled in read-only mode regardless of selection.
         """
-        self.delete_btn.setEnabled(bool(self.tree.selectedItems()))
+        self.delete_btn.setEnabled(bool(self.tree.selectedItems()) and not self.is_read_only)
+        self._update_bind_button_visibility()
+
+    def _selected_investigation_id(self):
+        """Return the investigation id owning the current tree selection."""
+        selected = self.tree.selectedItems()
+        if not selected:
+            return None
+        item = selected[0]
+        if item.text(1) == "Investigation":
+            return item.text(0)
+        parent = item.parent()
+        return parent.text(0) if parent is not None else None
+
+    def _update_bind_button_visibility(self) -> None:
+        """Show the bind action only for unbound/mismatched investigations."""
+        inv_id = self._selected_investigation_id()
+        category = None
+        if inv_id is not None:
+            category = self._classify_binding(self._binding_by_investigation.get(inv_id))
+        self.bind_profile_btn.setVisible(
+            not self.is_read_only and category in (CATEGORY_UNBOUND, CATEGORY_MISMATCH)
+        )
 
     def refresh(self):
-        """Refresh the investigations and studies list."""
+        """Refresh the investigations and studies list.
+
+        The profile filter is restored from QSettings on every refresh and
+        the binding block is read per investigation (never inferred from the
+        live profile), so bound/unbound/mismatch state stays honest.
+        """
         # Save current selection
         selected_items = self.tree.selectedItems()
         selected_data = None
@@ -211,16 +389,27 @@ class StudiesPage(ScrollablePage):
             item = selected_items[0]
             selected_data = (item.text(0), item.text(1), item.text(2))
 
+        self._restore_filter_combo()
+        identity = self._active_identity()
+
         self.tree.clear()
+        self._binding_by_investigation = {}
 
         dm = self.main_window.get_directory_manager()
         investigations = dm.list_investigations()
 
         for inv_id in investigations:
+            binding = self._read_binding_for(inv_id)
+            category = self._classify_binding(binding, identity)
+            self._binding_by_investigation[inv_id] = binding
+            if not self._filter_allows(category):
+                continue
+
             inv_item = QTreeWidgetItem(self.tree)
             inv_item.setText(0, inv_id)
             inv_item.setText(1, "Investigation")
             inv_item.setText(2, inv_id)
+            inv_item.setText(3, self._binding_column_text(binding, identity))
 
             studies = dm.list_studies(inv_id)
             for study_id in studies:
@@ -244,7 +433,7 @@ class StudiesPage(ScrollablePage):
                                 # Complete ISA-JSON structure: study name is in studies[0].title
                                 study_name = study_data["studies"][0].get("title", "")
                             else:
-                                # Bare study dict (converted datasets, e.g. inv_ukf)
+                                # Bare study dict (converted datasets)
                                 # carries the title directly; older simple
                                 # structures used "study_name".
                                 study_name = study_data.get("study_name") or study_data.get(
@@ -290,20 +479,22 @@ class StudiesPage(ScrollablePage):
                     )
                     return
 
-                # Save investigation metadata JSON
+                # Save investigation metadata JSON.  New investigations are
+                # bound to the active profile identity; existing files are
+                # never touched (read-only detection lives in
+                # utils.profile_binding).
+                investigation_json = {
+                    "identifier": inv_id,
+                    "title": inv_data["title"],
+                    "description": inv_data["description"],
+                    "created_at": inv_data["created_at"],
+                    "studies": [],
+                }
+                write_binding(investigation_json, get_profile().get_profile_identity())
+
                 inv_json_path = inv_path / f"{inv_id}.json"
                 with open(inv_json_path, "w", encoding="utf-8") as f:
-                    json.dump(
-                        {
-                            "identifier": inv_id,
-                            "title": inv_data["title"],
-                            "description": inv_data["description"],
-                            "created_at": inv_data["created_at"],
-                            "studies": [],
-                        },
-                        f,
-                        indent=2,
-                    )
+                    json.dump(investigation_json, f, indent=2)
 
                 # Auto-select the new investigation
                 self.main_window.set_investigation(inv_id)
@@ -422,6 +613,184 @@ class StudiesPage(ScrollablePage):
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to delete {item_type.lower()}:\n{str(e)}")
 
+    # ------------------------------------------------------------------
+    # Bind-to-active + profile-mismatch flow
+    # ------------------------------------------------------------------
+
+    def _on_bind_profile(self):
+        """Bind the selected investigation to the active profile."""
+        inv_id = self._selected_investigation_id()
+        if inv_id:
+            self.bind_investigation_to_active(inv_id)
+
+    def bind_investigation_to_active(
+        self, inv_id: str, *, confirm: bool = True, prompt=None
+    ) -> bool:
+        """Write the active identity into *inv_id*'s investigation JSON.
+
+        Only an explicit call writes: ``confirm`` asks the user first (tests
+        pass ``confirm=False`` or inject ``prompt``).  Returns ``True`` when
+        the block was written.
+        """
+        dm = self.main_window.get_directory_manager()
+        try:
+            inv_json_path = dm.get_investigation_path(inv_id) / f"{inv_id}.json"
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Invalid investigation id: {e}")
+            return False
+        if not inv_json_path.exists():
+            QMessageBox.warning(
+                self,
+                "No Investigation File",
+                f"No investigation JSON found for '{inv_id}'.",
+            )
+            return False
+
+        identity = self._active_identity()
+        if confirm:
+            ask = prompt if prompt is not None else QMessageBox.question
+            reply = ask(
+                self,
+                "Bind to active profile",
+                f"Bind investigation '{inv_id}' to the active profile "
+                f"'{identity.name or identity.id}'?\n\n"
+                "This writes the profile block into the investigation JSON.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return False
+
+        try:
+            with open(inv_json_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("investigation JSON is not an object")
+            write_binding(data, identity)
+            with open(inv_json_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to bind investigation:\n{str(e)}")
+            return False
+
+        self.main_window.status_bar.show_message(
+            f"Investigation '{inv_id}' bound to profile '{identity.name or identity.id}'"
+        )
+        self.refresh()
+        return True
+
+    def can_switch_profile(self) -> bool:
+        """Whether "Switch profile & restart" is possible in this session.
+
+        Only an explicit profile directory gives a known root to restart
+        with; a neutral (built-in) session cannot switch.
+        """
+        identity = self._active_identity()
+        root = identity.root
+        return bool(identity.source == "profile" and root and Path(root).is_dir())
+
+    def resolve_profile_mismatch(self, inv_id: str, binding=None, prompt=None) -> str:
+        """Ask how to open a mismatched investigation and apply the choice.
+
+        ``prompt`` is injectable (``prompt(inv_id, binding) -> choice``) so
+        GUI tests never touch a modal.  Returns one of
+        :data:`MISMATCH_READ_ONLY`, :data:`MISMATCH_CONTINUE`,
+        :data:`MISMATCH_SWITCH`.
+        """
+        if binding is None:
+            binding = self._read_binding_for(inv_id)
+        ask = prompt if prompt is not None else self._prompt_profile_mismatch
+        choice = ask(inv_id, binding)
+        if choice not in (MISMATCH_READ_ONLY, MISMATCH_CONTINUE, MISMATCH_SWITCH):
+            choice = MISMATCH_READ_ONLY
+        self._apply_profile_choice(choice)
+        return choice
+
+    def _apply_profile_choice(self, choice: str) -> None:
+        """Apply a mismatch choice to the window's read-only state."""
+        if choice == MISMATCH_CONTINUE:
+            self.main_window.set_read_only(False)
+            self.main_window.status_bar.show_message(
+                "Continuing with the mismatched profile — editing enabled"
+            )
+        elif choice == MISMATCH_SWITCH:
+            self._switch_active_profile()
+        else:
+            self.main_window.set_read_only(True)
+            self.main_window.status_bar.show_message(
+                "Read-only: investigation is bound to a different profile"
+            )
+
+    def _switch_active_profile(self) -> None:
+        """Explain how to restart with the owning profile (no mutation)."""
+        identity = self._active_identity()
+        QMessageBox.information(
+            self,
+            "Restart required",
+            f"Restart the application with --profile {identity.root} to load "
+            "the owning profile.\n\nNothing was written.",
+        )
+
+    def _prompt_profile_mismatch(self, inv_id: str, binding) -> str:
+        """Modal mismatch dialog (default prompt implementation)."""
+        box = QMessageBox(self)
+        set_test_id(box, "dialog.profileMismatch", accessible_name="Profile mismatch")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Profile mismatch")
+        box.setText(f"'{inv_id}' is {describe_binding(binding)}.")
+        box.setInformativeText(
+            "The active profile differs from the profile this investigation is "
+            "bound to. Read-only disables Save, Delete, Add and auto-save so the "
+            "data cannot be written under the wrong profile."
+        )
+        readonly_btn = box.addButton("Read-only", QMessageBox.ButtonRole.AcceptRole)
+        if readonly_btn is not None:
+            set_test_id(
+                readonly_btn,
+                "dialog.profileMismatch.readOnlyButton",
+                accessible_name="Read-only",
+            )
+        continue_btn = box.addButton("Continue anyway", QMessageBox.ButtonRole.DestructiveRole)
+        if continue_btn is not None:
+            set_test_id(
+                continue_btn,
+                "dialog.profileMismatch.continueButton",
+                accessible_name="Continue anyway",
+            )
+        switch_btn = None
+        if self.can_switch_profile():
+            switch_btn = box.addButton(
+                "Switch profile & restart", QMessageBox.ButtonRole.ActionRole
+            )
+            if switch_btn is not None:
+                set_test_id(
+                    switch_btn,
+                    "dialog.profileMismatch.switchButton",
+                    accessible_name="Switch profile and restart",
+                )
+        else:
+            box.setDetailedText(
+                "Switch profile & restart is unavailable: no explicit profile "
+                "root is active (running on the built-in neutral defaults)."
+            )
+        box.setDefaultButton(readonly_btn)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked is continue_btn:
+            return MISMATCH_CONTINUE
+        if switch_btn is not None and clicked is switch_btn:
+            return MISMATCH_SWITCH
+        return MISMATCH_READ_ONLY
+
+    def _maybe_handle_profile_mismatch(self, inv_id: str):
+        """Prompt only when *inv_id* carries a non-matching binding."""
+        binding = self._binding_by_investigation.get(inv_id)
+        if binding is None and inv_id not in self._binding_by_investigation:
+            binding = self._read_binding_for(inv_id)
+        if self._classify_binding(binding) == CATEGORY_MISMATCH:
+            return self.resolve_profile_mismatch(inv_id, binding)
+        return None
+
     def _on_item_double_clicked(self, item: QTreeWidgetItem, column: int):
         """Handle double-click on tree item."""
         item_type = item.text(1)
@@ -429,6 +798,7 @@ class StudiesPage(ScrollablePage):
         if item_type == "Investigation":
             inv_id = item.text(0)
             self.main_window.set_investigation(inv_id)
+            self._maybe_handle_profile_mismatch(inv_id)
             self.main_window.status_bar.show_message(f"Selected investigation: {inv_id}")
 
         elif item_type == "Study":
@@ -439,6 +809,7 @@ class StudiesPage(ScrollablePage):
             study_id = item.text(2)
             self.main_window.set_investigation(inv_id)
             self.main_window.set_study(study_id)
+            self._maybe_handle_profile_mismatch(inv_id)
             self.main_window.status_bar.show_message(f"Selected study: {study_id}")
 
     def _on_item_clicked(self, item: QTreeWidgetItem, column: int):
@@ -486,6 +857,23 @@ class StudiesPage(ScrollablePage):
                     )
         except Exception:
             pass
+
+        # Binding provenance: read the JSON block, never infer from the
+        # live profile.  A mismatched/unbound investigation gets the
+        # Bind-to-active action (explicit click only).
+        binding = self._binding_by_investigation.get(inv_id)
+        if binding is None and inv_id not in self._binding_by_investigation:
+            binding = self._read_binding_for(inv_id)
+        identity = self._active_identity()
+        active_name = identity.name or identity.id or "neutral"
+        active_label = f"{active_name} ({identity.id or 'neutral'})"
+        html_parts.append(
+            f"<span>Binding:</span> "
+            f"{ISAJsonPreviewHelper._escape(describe_binding(binding, identity))}<br>"
+        )
+        html_parts.append(
+            f"<span>Active profile:</span> {ISAJsonPreviewHelper._escape(active_label)}<br>"
+        )
 
         html_parts.append("<br>")
 
@@ -556,7 +944,7 @@ class StudiesPage(ScrollablePage):
     def _files_on_disk_html(self, dm, inv_id: str, study_id: str) -> str:
         """Summarize the study's on-disk file sets (original vs converted).
 
-        Converted datasets (e.g. inv_ukf) keep the two sets under
+        Converted datasets (e.g. inv_example) keep the two sets under
         ``files/original/`` and ``files/converted/``; the ISA-JSON dataFiles
         only reference the originals, so the counts here are the only place
         the converted set is visible from the studies page.
@@ -578,10 +966,7 @@ class StudiesPage(ScrollablePage):
         if not any(study_path.glob("files/*")):
             return ""
 
-        return (
-            '<br><b>Files on disk:</b> '
-            f"{ISAJsonPreviewHelper._escape(' | '.join(parts))}<br>"
-        )
+        return "<br><b>Files on disk:</b> " f"{ISAJsonPreviewHelper._escape(' | '.join(parts))}<br>"
 
     def on_enter(self):
         """Called when the page is shown."""

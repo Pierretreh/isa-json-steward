@@ -1,0 +1,36 @@
+{
+  "@id": "https://example.org/assays/microscopy_assay",
+  "@type": "neutral:MicroscopyAssay",
+  "name": "Microscopy assay",
+  "description": "Generic microscopy imaging",
+  "measurementType": {
+    "annotationValue": "microscopy",
+    "termSource": "OBI"
+  },
+  "technologyType": {
+    "annotationValue": "microscopy",
+    "termSource": "OBI"
+  },
+  "technologyPlatform": "microscope",
+  "parameters": [
+    {
+      "name": "magnification",
+      "description": "Microscope magnification",
+      "defaultValue": ""
+    }
+  ],
+  "inputs": [
+    {
+      "name": "sample",
+      "description": "Sample imaged",
+      "materialType": "sample"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "image",
+      "description": "Raw microscopy image",
+      "materialType": "data"
+    }
+  ]
+}

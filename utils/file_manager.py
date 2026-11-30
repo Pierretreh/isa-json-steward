@@ -365,7 +365,7 @@ class FileManager:
                     files.append(file_meta)
         elif study_data:
             # Simple format: files are in assays[i].files.  Bare ISA-JSON
-            # study dicts (converted datasets, e.g. inv_ukf) instead carry
+            # study dicts (converted datasets) instead carry
             # assays[i].dataFiles at the top level -- route them through the
             # same ISA->metadata conversion as the wrapped format.
             assays = study_data.get("assays", [])
@@ -599,7 +599,7 @@ class FileManager:
         data_file_id = data_file.get("@id", "")
 
         # "Original file" comment distinguishes the original set from
-        # converted counterparts in converted datasets (e.g. inv_ukf).
+        # converted counterparts in converted datasets.
         file_set = ""
         for comment in data_file.get("comments", []):
             if comment.get("name") == "Original file":

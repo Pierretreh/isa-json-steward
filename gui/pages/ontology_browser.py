@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ..agent_tools.ids import set_test_id
+from ..profile_display import ontology_source_label
 from ..widgets.common import ActionButton, SectionHeader, set_ui_role
 from ..widgets.graph_widget import GraphWidget
 from .base_page import ScrollablePage
@@ -36,12 +37,30 @@ class OntologyBrowserPage(ScrollablePage):
         self.current_category = None
         self.ontology_graph = None
         self._is_updating_selection = False  # Flag to prevent mutual recursion
+        #: Namespace of the ontology manager used for the current tree (not
+        #: the live profile, so a stale tree never filters by a new profile).
+        self._namespace_uri = ""
+        #: (profile_id, base_path) of the manager that produced the tree.
+        self._loaded_manager_key = None
         self.setup_ontology_ui()
 
     def setup_ontology_ui(self):
         """Set up the ontology browser UI."""
         # Header
         self.add_widget(SectionHeader("Ontology Browser"))
+
+        # Ontology provenance: which profile/file the terms came from.
+        self.source_label = QLabel("Ontology source: unknown")
+        set_test_id(
+            self.source_label,
+            "page.ontology.sourceLabel",
+            accessible_name="Ontology source",
+        )
+        self.source_label.setWordWrap(True)
+        self.source_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        set_ui_role(self.source_label, "muted")
+        self.source_label.setStyleSheet("padding: 2px; font-size: 11px;")
+        self.add_widget(self.source_label)
 
         # Search
         search_layout = QHBoxLayout()
@@ -394,14 +413,23 @@ class OntologyBrowserPage(ScrollablePage):
         self.legend_widget.setVisible(self.legend_visible)
 
     def _load_ontology(self):
-        """Load ontology structure into tree and graph."""
+        """Load ontology structure into tree and graph.
+
+        Clears ``ontology_data`` first (a stale term set must never survive a
+        reload) and filters terms by the *manager's* namespace, so a tree
+        built for one profile cannot be re-filtered against another.
+        """
         self.tree.clear()
+        self.ontology_data = {}
 
         om = self.main_window.get_ontology_manager()
+        self._loaded_manager_key = self._manager_key(om)
 
         try:
             # Load ontology graph
             self.ontology_graph = om.load_ontology()
+            self._namespace_uri = om.namespace_uri or ""
+            self.source_label.setText(ontology_source_label(om.source_info()))
 
             # Create category items
             categories = ["Materials", "Processes", "Assays", "DataFiles", "Parameters", "External"]
@@ -415,9 +443,7 @@ class OntologyBrowserPage(ScrollablePage):
             # Extract all ontology terms and categorize them
             from rdflib import OWL, RDF, RDFS
 
-            from utils.config_loader import get_profile
-
-            ns_uri = get_profile().get_namespace()
+            ns_uri = self._namespace_uri
             term_count = 0
             for s in self.ontology_graph.subjects(RDF.type, OWL.Class):
                 s_str = str(s)
@@ -477,6 +503,7 @@ class OntologyBrowserPage(ScrollablePage):
 
         except Exception as e:
             self.main_window.status_bar.show_message(f"Error loading ontology: {e}")
+            self.source_label.setText(ontology_source_label(om.source_info()))
             # Load sample data as fallback
             self._load_sample_data()
 
@@ -496,9 +523,7 @@ class OntologyBrowserPage(ScrollablePage):
         """
         from rdflib import OWL, RDF, RDFS, Namespace, URIRef
 
-        from utils.config_loader import get_profile
-
-        _PROJECT_NS = Namespace(get_profile().get_namespace())  # noqa: F841
+        _PROJECT_NS = Namespace(self._namespace_uri)  # noqa: F841
         uri_ref = URIRef(uri)
 
         # Check if it's a NamedIndividual (parameters)
@@ -526,9 +551,7 @@ class OntologyBrowserPage(ScrollablePage):
                     return "DataFiles" if "DataFiles" in categories else None
 
         # Check if it's an external URI
-        from utils.config_loader import get_profile as _get_profile
-
-        if not uri.startswith(_get_profile().get_namespace()):
+        if not uri.startswith(self._namespace_uri):
             return "External" if "External" in categories else None
 
         # Fallback to name patterns
@@ -807,11 +830,23 @@ class OntologyBrowserPage(ScrollablePage):
         """Handle category selection change."""
         self._load_graph_data(category)
 
+    @staticmethod
+    def _manager_key(manager) -> tuple:
+        """Return the identity partition of *manager* (profile id + base path)."""
+        return (getattr(manager, "profile_id", ""), str(getattr(manager, "base_path", "")))
+
     def on_enter(self):
-        """Called when the page is shown."""
-        # Load ontology if not already loaded
-        if self.tree.topLevelItemCount() == 0:
+        """Called when the page is shown.
+
+        Reloads when the tree is empty *or* the manager identity changed
+        (profile switch / different ontologies root), and refreshes the
+        provenance label on every entry.
+        """
+        om = self.main_window.get_ontology_manager()
+        if self.tree.topLevelItemCount() == 0 or self._manager_key(om) != self._loaded_manager_key:
             self._load_ontology()
+        else:
+            self.source_label.setText(ontology_source_label(om.source_info()))
 
     def on_exit(self):
         """Called when the page is hidden."""

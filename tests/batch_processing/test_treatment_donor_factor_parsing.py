@@ -136,9 +136,9 @@ class TestTreatmentDonorFactorRule:
         # lower-cased on normalisation, so accept "um"/"mm" as well).
         assert "concentration" in factor_values
         for conc in factor_values["concentration"]:
-            assert conc.endswith(("uM", "um", "mM", "mm")), (
-                f"concentration '{conc}' must carry units"
-            )
+            assert conc.endswith(
+                ("uM", "um", "mM", "mm")
+            ), f"concentration '{conc}' must carry units"
 
     def test_eight_unique_combinations(self, synthetic_profile):
         exp = self._exp()

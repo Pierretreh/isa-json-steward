@@ -107,14 +107,22 @@ def copy2_with_retry(
 class FileOrganizer:
     """Organizer for converted files into ISA-JSON structure."""
 
-    def __init__(self, investigation_id: str = "inv_default"):
+    def __init__(
+        self,
+        investigation_id: str = "inv_default",
+        attachment_ledger_schema: str = "isa-steward/eln-attachment-ledger/1",
+    ):
         """
         Initialize the file organizer.
 
         Args:
             investigation_id: Investigation identifier
+            attachment_ledger_schema: Schema id written into each study's
+                ``eln/attachment_ledger.json`` (from the active profile's
+                ``schemas.eln_attachment_ledger``; neutral by default).
         """
         self.investigation_id = investigation_id
+        self.attachment_ledger_schema = attachment_ledger_schema
         self.logger = logging.getLogger(__name__)
 
     def organize_investigation(
@@ -218,10 +226,7 @@ class FileOrganizer:
         for study in studies:
             if not isinstance(study, dict):
                 continue
-            sid = str(
-                study.get("identifier")
-                or str(study.get("@id", "")).rsplit("/", 1)[-1]
-            )
+            sid = str(study.get("identifier") or str(study.get("@id", "")).rsplit("/", 1)[-1])
             study_path = inv / "studies" / sid
             if not study_path.is_dir():
                 continue
@@ -248,9 +253,7 @@ class FileOrganizer:
                 )
                 if not any(candidate.is_file() for candidate in candidates):
                     if rel.name not in present_names:
-                        missing.append(
-                            {"study": sid, "kind": "dataFile", "name": name}
-                        )
+                        missing.append({"study": sid, "kind": "dataFile", "name": name})
             ledger_path = study_path / "eln" / "attachment_ledger.json"
             if ledger_path.is_file():
                 try:
@@ -276,20 +279,14 @@ class FileOrganizer:
                     checked += 1
                     target = study_path / "eln" / "attachments" / name
                     if not target.is_file():
-                        missing.append(
-                            {"study": sid, "kind": "attachment", "name": str(name)}
-                        )
+                        missing.append({"study": sid, "kind": "attachment", "name": str(name)})
         result = {"ok": not missing, "checked": checked, "missing": missing}
         try:
-            (inv / "file_parity.json").write_text(
-                json.dumps(result, indent=2), encoding="utf-8"
-            )
+            (inv / "file_parity.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         except OSError as exc:  # pragma: no cover - defensive
             self.logger.warning("Could not write file parity report: %s", exc)
         for item in missing:
-            self.logger.warning(
-                "Missing %s for %s: %s", item["kind"], item["study"], item["name"]
-            )
+            self.logger.warning("Missing %s for %s: %s", item["kind"], item["study"], item["name"])
         return result
 
     def _finalize_layout(self, output_path: Path, investigation_path: Path) -> None:
@@ -305,8 +302,8 @@ class FileOrganizer:
         layout has no duplicate copies:
 
             investigations/
-              inv_ukf/
-                inv_ukf.json
+              <investigation_id>/
+                <investigation_id>.json
                 conversion_manifest.json
                 directory_manifest.json
                 studies/<id>/study.json + files/...
@@ -487,7 +484,11 @@ class FileOrganizer:
 
         # Copy original and converted files
         self._organize_study_files(
-            conversion_results, all_data_files, original_path, converted_path, data_root,
+            conversion_results,
+            all_data_files,
+            original_path,
+            converted_path,
+            data_root,
             experiment_folder=exp_folder,
         )
 
@@ -565,12 +566,10 @@ class FileOrganizer:
             att_dir = eln_dir / "attachments"
             att_dir.mkdir(parents=True, exist_ok=True)
             att_dest = att_dir / file_name
-            if not att_dest.exists() and copy2_with_retry(
-                att_source, att_dest, log=self.logger
-            ):
+            if not att_dest.exists() and copy2_with_retry(att_source, att_dest, log=self.logger):
                 copied.append(file_name)
         ledger = {
-            "schema": "isa-inm/eln-attachment-ledger/1",
+            "schema": self.attachment_ledger_schema,
             "docId": data.get("docId", ""),
             "studyId": data.get("studyId", ""),
             "title": data.get("title", ""),
@@ -631,9 +630,7 @@ class FileOrganizer:
         if experiment_folder:
             marker = f"/{experiment_folder}/"
             conversion_results = [
-                r
-                for r in conversion_results
-                if marker in Path(r.source_file).as_posix()
+                r for r in conversion_results if marker in Path(r.source_file).as_posix()
             ]
 
         for data_file in data_files:
@@ -701,22 +698,34 @@ class FileOrganizer:
                                     f"Skipped metadata XML (unreadable): {rel_sidecar}"
                                 )
 
-                # Copy converted file
+                # Copy converted file into the MIRRORED source subfolder
+                # (``files/converted/<relative subpath>/<name>``).  A flat
+                # ``files/converted/`` let same-named derived artifacts from
+                # different source subfolders overwrite each other — e.g. every
+                # timepoint folder's ``Image.xml`` becomes ``Image.json``, so
+                # only the last one survived.  Originals are unaffected: they
+                # were already copied with their subfolder-relative name above.
+                converted_rel = Path(fn_norm).parent
                 if result.target_file and Path(result.target_file).exists():
                     converted_name = Path(result.target_file).name
-                    dest = converted_path / converted_name
+                    dest = converted_path / converted_rel / converted_name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
                     if not dest.exists():
                         if copy2_with_retry(result.target_file, dest, log=self.logger):
-                            self.logger.info(f"Copied converted: {converted_name}")
+                            self.logger.info(f"Copied converted: {converted_rel / converted_name}")
                         else:
                             self.logger.warning(f"Skipped converted (unreadable): {converted_name}")
 
                 # Copy the metadata sidecar (if any) next to the
                 # converted file so the study folder is self-contained
                 # (layout restructure: no flat global metadata dump).
+                # Same mirrored subfolder as the converted artifact it
+                # describes, so two ``Image_metadata.json`` records from
+                # different timepoints cannot collide either.
                 if result.metadata_file and Path(result.metadata_file).exists():
                     meta_name = Path(result.metadata_file).name
-                    meta_dest = converted_path / meta_name
+                    meta_dest = converted_path / converted_rel / meta_name
+                    meta_dest.parent.mkdir(parents=True, exist_ok=True)
                     if not meta_dest.exists():
                         if copy2_with_retry(result.metadata_file, meta_dest, log=self.logger):
                             self.logger.info(f"Copied metadata: {meta_name}")
@@ -747,15 +756,18 @@ class FileOrganizer:
                     if copy2_with_retry(source, dest, log=self.logger):
                         self.logger.info(f"Copied metadata document: {src_rel}")
                     else:
-                        self.logger.warning(
-                            f"Skipped metadata document (unreadable): {src_rel}"
-                        )
+                        self.logger.warning(f"Skipped metadata document (unreadable): {src_rel}")
+                # Mirror the document's own subfolder inside ``files/converted``
+                # (same collision-proofing as the data-file loop above).
+                doc_rel = Path(src_rel).parent
                 if result.target_file and Path(result.target_file).exists():
-                    tdest = converted_path / Path(result.target_file).name
+                    tdest = converted_path / doc_rel / Path(result.target_file).name
+                    tdest.parent.mkdir(parents=True, exist_ok=True)
                     if not tdest.exists():
                         copy2_with_retry(result.target_file, tdest, log=self.logger)
                 if result.metadata_file and Path(result.metadata_file).exists():
-                    mdest = converted_path / Path(result.metadata_file).name
+                    mdest = converted_path / doc_rel / Path(result.metadata_file).name
+                    mdest.parent.mkdir(parents=True, exist_ok=True)
                     if not mdest.exists():
                         copy2_with_retry(result.metadata_file, mdest, log=self.logger)
 
@@ -859,41 +871,60 @@ class FileOrganizer:
             self.logger.warning(f"Could not find converted file for: {filename}")
             return ""
 
+    @staticmethod
+    def _resolve_reference_investigation(reference_investigation: str) -> Optional[Path]:
+        """Resolve a reference-investigation spec to its investigation JSON.
+
+        Accepts either a direct ``.../inv_<id>/inv_<id>.json`` path or the
+        ``<dir>/<investigation_id>/<investigation_id>.json`` layout (passing
+        the ``<dir>/<investigation_id>`` directory or the file itself).
+        """
+        path = Path(reference_investigation)
+        if path.is_file():
+            return path
+        candidate = path / f"{path.name}.json"
+        if candidate.is_file():
+            return candidate
+        return None
+
     def create_material_references(
-        self, investigation_json: Dict[str, Any], inv_inm_path: Optional[str] = None
+        self,
+        investigation_json: Dict[str, Any],
+        reference_investigation: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Create material references to inv_inm investigation.
+        Add material references from a reference investigation.
 
         Args:
             investigation_json: ISA-JSON investigation data
-            inv_inm_path: Path to inv_inm investigation
+            reference_investigation: Direct investigation JSON path or
+                ``<dir>/<investigation_id>/<investigation_id>.json``
 
         Returns:
             Updated investigation JSON with material references
         """
-        if not inv_inm_path:
-            self.logger.info("No inv_inm path provided, skipping material references")
+        if not reference_investigation:
+            self.logger.info("No reference investigation provided, skipping material references")
             return investigation_json
 
-        inv_inm_file = Path(inv_inm_path) / "inv_inm" / "inv_inm.json"
-
-        if not inv_inm_file.exists():
-            self.logger.warning(f"inv_inm investigation file not found: {inv_inm_file}")
+        reference_file = self._resolve_reference_investigation(reference_investigation)
+        if reference_file is None:
+            self.logger.warning(
+                "Reference investigation file not found for: %s",
+                reference_investigation,
+            )
             return investigation_json
 
-        # Load inv_inm investigation
         try:
-            with open(inv_inm_file, "r", encoding="utf-8") as f:
-                inv_inm_data = json.load(f)
+            with open(reference_file, "r", encoding="utf-8") as f:
+                reference_data = json.load(f)
         except Exception as e:
-            self.logger.error(f"Error loading inv_inm investigation: {e}")
+            self.logger.error(f"Error loading reference investigation: {e}")
             return investigation_json
 
-        # Extract material references from inv_inm
-        material_refs = self._extract_material_references(inv_inm_data)
+        reference_id = reference_file.stem
+        material_refs = self._extract_material_references(reference_data, reference_id)
 
-        # Add material references to the investigation studies
         studies = investigation_json.get("studies", [])
         for study in studies:
             study["materialReferences"] = material_refs
@@ -901,19 +932,22 @@ class FileOrganizer:
         self.logger.info(f"Added {len(material_refs)} material references to the investigation")
         return investigation_json
 
-    def _extract_material_references(self, inv_inm_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def _extract_material_references(
+        self, reference_data: Dict[str, Any], investigation_id: str = ""
+    ) -> List[Dict[str, Any]]:
         """
-        Extract material references from inv_inm investigation.
+        Extract material references from a reference investigation.
 
         Args:
-            inv_inm_data: inv_inm investigation data
+            reference_data: Reference investigation data
+            investigation_id: Identifier recorded on each material reference
 
         Returns:
             List of material reference dictionaries
         """
         material_refs = []
 
-        studies = inv_inm_data.get("studies", [])
+        studies = reference_data.get("studies", [])
         for study in studies:
             # Extract sources
             sources = study.get("materials", {}).get("sources", [])
@@ -922,7 +956,7 @@ class FileOrganizer:
                     {
                         "materialType": "source",
                         "materialId": source.get("name", ""),
-                        "investigationId": "inv_inm",
+                        "investigationId": investigation_id,
                         "studyId": study.get("identifier", ""),
                     }
                 )
@@ -934,7 +968,7 @@ class FileOrganizer:
                     {
                         "materialType": "sample",
                         "materialId": sample.get("name", ""),
-                        "investigationId": "inv_inm",
+                        "investigationId": investigation_id,
                         "studyId": study.get("identifier", ""),
                     }
                 )
@@ -1000,9 +1034,16 @@ class FileOrganizer:
         """
         inv_path = Path(investigation_path)
 
+        # Relocatable manifest: ``investigation_path`` is recorded relative to
+        # the directory the manifest itself lives in (``"."``), so moving or
+        # copying the investigation keeps the manifest valid.  It used to embed
+        # the absolute/tmp output path, which made placed investigations
+        # non-relocatable.
         manifest = {
             "investigation_id": self.investigation_id,
-            "investigation_path": str(inv_path),
+            "path_scheme": "relative-to-investigation-root",
+            "investigation_path": ".",
+            "investigation_dirname": inv_path.name,
             "creation_date": datetime.now().isoformat(),
             "directory_structure": self._build_directory_structure(inv_path),
             "file_count": self._count_files(inv_path),
@@ -1098,14 +1139,14 @@ def main():
     # Test parameters
     test_folder = "data"
     output_dir = "organized_output"
-    inv_inm_path = "investigations/inv_1"
+    reference_investigation = "investigations/inv_1"
 
     if len(sys.argv) > 1:
         test_folder = sys.argv[1]
     if len(sys.argv) > 2:
         output_dir = sys.argv[2]
     if len(sys.argv) > 3:
-        inv_inm_path = sys.argv[3]
+        reference_investigation = sys.argv[3]
 
     # Step 1: Scan experiments
     print("Step 1: Scanning experiments...")
@@ -1148,7 +1189,9 @@ def main():
     organizer = FileOrganizer(investigation_id=inv_id)
 
     # Add material references
-    investigation_dict = organizer.create_material_references(investigation_dict, inv_inm_path)
+    investigation_dict = organizer.create_material_references(
+        investigation_dict, reference_investigation
+    )
 
     # Organize investigation with full study data for file copying
     inv_path = organizer.organize_investigation(

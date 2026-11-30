@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
 from utils.logging_config import get_logger
 
 from ..agent_tools.ids import set_test_id
+from ..profile_display import profile_detail
 from ..widgets.collapsible_group_box import CollapsibleGroupBox
 from ..widgets.common import ActionButton, DangerButton, PrimaryButton, SectionHeader, set_ui_role
 from ..widgets.path_picker import PathPicker
@@ -92,6 +93,9 @@ class SettingsPage(ScrollablePage):
         # Load config from settings.json
         self._load_config_from_file()
 
+        # Active profile (read-only provenance; switching stays CLI/env-only)
+        self._setup_profile_section()
+
         # Appearance Section
         self._setup_appearance_section()
 
@@ -123,6 +127,37 @@ class SettingsPage(ScrollablePage):
         # sections (each QFormLayout otherwise sizes its label column to its
         # own longest label -- sweep evidence: Appearance x=350 vs x=385..444).
         self._align_form_columns()
+
+    def _setup_profile_section(self):
+        """Show the active profile identity as read-only provenance.
+
+        The GUI deliberately offers no profile switching: the profile is
+        chosen at startup (``--profile`` / ``ISA_STEWARD_PROFILE``).  This
+        panel only reports what the running session loaded.
+        """
+        from utils.config_loader import get_profile
+
+        self.add_widget(SectionHeader("Active Profile"))
+
+        profile_group = CollapsibleGroupBox("Profile Identity")
+        profile_layout = self._make_form_layout()
+
+        self.profile_value_label = QLabel()
+        set_test_id(
+            self.profile_value_label,
+            "page.settings.profileValueLabel",
+            accessible_name="Active profile identity",
+        )
+        self.profile_value_label.setWordWrap(True)
+        self.profile_value_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        identity = get_profile().get_profile_identity()
+        self.profile_value_label.setText(profile_detail(identity))
+        profile_layout.addRow("Active profile:", self.profile_value_label)
+
+        profile_group.add_layout(profile_layout)
+        self.add_widget(profile_group)
 
     def _load_config_from_file(self):
         """Load configuration from the settings config file.
@@ -365,6 +400,10 @@ class SettingsPage(ScrollablePage):
     def _setup_directories_section(self):
         """Set up directories settings section."""
         dirs_config = self._raw_config.get("directories", {})
+        # Keep the configured value verbatim: the visible Ontologies Root
+        # field shows the *effective* profile path (read-only), so Save must
+        # not write that resolved absolute path back into the config.
+        self._configured_ontologies_root = str(dirs_config.get("ontologies_root", "ontologies"))
 
         dirs_group = CollapsibleGroupBox("Directory Configuration")
         dirs_layout = self._make_form_layout()
@@ -412,16 +451,31 @@ class SettingsPage(ScrollablePage):
         self.templates_root_edit.textChanged.connect(self._mark_restart_required)
         dirs_layout.addRow("Templates Root:", self.templates_root_edit)
 
-        # Ontologies Root
+        # Ontologies Root (read-only effective path)
+        # OntologyManager resolves profile.json's ontologies_dir against the
+        # profile root; an editable text field here implied a setting that
+        # was not honored.  Show the effective path instead.
         self.ontologies_root_edit = QLineEdit()
         set_test_id(
             self.ontologies_root_edit,
             "page.settings.ontologiesRootField",
             accessible_name="Ontologies root",
         )
-        self.ontologies_root_edit.setAccessibleDescription("Directory that stores ontologies")
-        self.ontologies_root_edit.setText(dirs_config.get("ontologies_root", "ontologies"))
-        self.ontologies_root_edit.textChanged.connect(self._mark_restart_required)
+        self.ontologies_root_edit.setAccessibleDescription(
+            "Effective ontologies directory resolved from profile.json (read-only)"
+        )
+        try:
+            from utils.config_loader import get_profile
+
+            effective_ontologies_root = str(get_profile().get_ontologies_root())
+        except Exception:
+            effective_ontologies_root = self._configured_ontologies_root
+        self.ontologies_root_edit.setText(effective_ontologies_root)
+        self.ontologies_root_edit.setReadOnly(True)
+        self.ontologies_root_edit.setToolTip(
+            "Resolved from profile.json (ontologies_dir) — read-only; "
+            "change it in the profile configuration."
+        )
         dirs_layout.addRow("Ontologies Root:", self.ontologies_root_edit)
 
         # Exports Root
@@ -1002,7 +1056,7 @@ class SettingsPage(ScrollablePage):
                 "base_path": self.base_path_picker.path(),
                 "investigations_root": self.investigations_root_edit.text(),
                 "templates_root": self.templates_root_edit.text(),
-                "ontologies_root": self.ontologies_root_edit.text(),
+                "ontologies_root": self._configured_ontologies_root,
                 "exports_root": self.exports_root_edit.text(),
                 "archive_root": self.archive_root_edit.text(),
                 "config_root": self.config_root_edit.text(),
@@ -1134,7 +1188,9 @@ class SettingsPage(ScrollablePage):
         self.base_path_picker.set_path(".")
         self.investigations_root_edit.setText("investigations")
         self.templates_root_edit.setText("templates")
-        self.ontologies_root_edit.setText("ontologies")
+        # The Ontologies Root field is read-only (effective profile path);
+        # resetting only restores the configured value that Save writes.
+        self._configured_ontologies_root = "ontologies"
         self.exports_root_edit.setText("exports")
         self.archive_root_edit.setText("archive")
         self.config_root_edit.setText("config")

@@ -3,7 +3,14 @@ Base class for all pages in the ISA-JSON Data Steward GUI.
 """
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import QHBoxLayout, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import (
+    QAbstractButton,
+    QHBoxLayout,
+    QScrollArea,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
 
 class BasePage(QWidget):
@@ -12,6 +19,17 @@ class BasePage(QWidget):
     # Signal emitted when page data changes (for auto-save)
     dataChanged = pyqtSignal()
 
+    #: Final ``testId`` segments of the action buttons disabled while the
+    #: page is read-only (profile-mismatch flow).  Pages whose editable
+    #: surface does not follow this naming can override
+    #: :meth:`_editable_widgets`.
+    READ_ONLY_BUTTON_SUFFIXES = (
+        "saveButton",
+        "addButton",
+        "deleteButton",
+        "validateButton",
+    )
+
     # Whether ``save_data()`` actually persists page data.  Pages with
     # manual-only persistence (SettingsPage, U-02) set this False so the
     # auto-save tick never claims "Auto-saved" for a no-op save (U-07).
@@ -19,6 +37,10 @@ class BasePage(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        #: Read-only (profile-mismatch) state; see :meth:`set_read_only`.
+        self._read_only = False
+        #: Enabled state of each editable widget before read-only was applied.
+        self._read_only_prior_state: dict[QWidget, bool] = {}
         self.setObjectName("contentPage")
         # U-03: QWidget subclasses do not paint QSS backgrounds without this
         # attribute -- it makes the ``QWidget#contentPage`` background rule
@@ -57,6 +79,56 @@ class BasePage(QWidget):
     def save_data(self):
         """Save page data. Override in subclasses."""
         pass
+
+    @property
+    def is_read_only(self) -> bool:
+        """Whether the page is currently in read-only mode."""
+        return bool(self._read_only)
+
+    def _editable_widgets(self) -> list[QWidget]:
+        """Return the widgets disabled while the page is read-only.
+
+        Base implementation walks the page's tagged ``QAbstractButton``
+        children and selects those whose final ``testId`` segment is one of
+        :attr:`READ_ONLY_BUTTON_SUFFIXES` (``saveButton``/``addButton``/
+        ``deleteButton``/``validateButton``).  Pages with a different action
+        surface override this to return their own list.
+        """
+        widgets: list[QWidget] = []
+        for widget in self.findChildren(QAbstractButton):
+            test_id = widget.property("testId")
+            if not test_id:
+                continue
+            name = str(test_id).rsplit(".", 1)[-1]
+            if name in self.READ_ONLY_BUTTON_SUFFIXES:
+                widgets.append(widget)
+        return widgets
+
+    def set_read_only(self, read_only: bool) -> None:
+        """Enter or leave read-only mode (default: disable action buttons).
+
+        Read-only is used by the investigation/profile-mismatch flow: opening
+        an investigation bound to a different profile offers a read-only view
+        where Save/Add/Delete/Validate are disabled.  The previous enabled
+        state of each widget is restored when read-only is turned off, so a
+        button that was legitimately disabled stays disabled.
+        """
+        read_only = bool(read_only)
+        self._read_only = read_only
+        widgets = self._editable_widgets()
+        if read_only:
+            self._read_only_prior_state = {}
+            for widget in widgets:
+                if widget not in self._read_only_prior_state:
+                    self._read_only_prior_state[widget] = widget.isEnabled()
+                widget.setEnabled(False)
+        else:
+            for widget in widgets:
+                try:
+                    widget.setEnabled(self._read_only_prior_state.get(widget, True))
+                except RuntimeError:  # deleted between read-only toggles
+                    pass
+            self._read_only_prior_state = {}
 
     def set_investigation(self, investigation_id: str):
         """Set the current investigation ID."""

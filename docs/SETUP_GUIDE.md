@@ -33,6 +33,126 @@ python -m gui.main
 
 The GUI automatically creates the required directory structure on first launch.
 
+## Profiles and plugins
+
+The core ships neutral defaults only. Project-specific concepts are supplied
+by an **external profile** directory that is never committed to the core repo:
+
+```text
+my-profile/
+├── profile.json     # optional "plugins" and "schemas" blocks
+├── config/          # experiment patterns, factor rules, assay registry, ...
+├── templates/       # assay / protocol templates
+└── scripts/         # optional Python plugin modules
+```
+
+`profile.json` may declare plugin modules (paths relative to the profile root)
+and schema ids; every key is optional:
+
+```json
+"plugins": {
+  "eln_parser": "scripts/eln_parser.py",
+  "eln_conditions": "scripts/eln_conditions.py",
+  "eln_semantics": "scripts/eln_semantics.py",
+  "rule_helpers": "scripts/rule_helpers.py"
+},
+"schemas": {
+  "eln_document": "isa-steward/eln-document/1",
+  "eln_document_index": "isa-steward/eln-document-index/1",
+  "eln_attachment_ledger": "isa-steward/eln-attachment-ledger/1"
+}
+```
+
+`ProfileLoader` caches each loaded plugin; a missing or malformed plugin logs a
+warning and falls back to the core neutral implementation (`strict=True` raises
+`ProfileConfigError` instead, for CI and production profiles). Config files
+missing from the profile fall back to the core `config/` with a warning, so an
+incomplete profile is easy to spot.
+
+Select a profile in any of these ways:
+
+```bash
+# GUI
+python -m gui.main --profile ./path/to/profile/
+
+# Batch pipeline
+isa-json-steward-batch --data-root ./data --output-dir ./output --profile ./path/to/profile/
+
+# Environment variable (used when --profile is omitted)
+export ISA_STEWARD_PROFILE=./path/to/profile/
+```
+
+**With no profile**, the GUI and batch pipeline still run against the built-in
+neutral `config/`: generic classification and factor rules apply, ELN prose
+mining is skipped, and ELN semantics are no-ops. Profile-dependent features
+degrade gracefully — they never crash.
+
+### Profile identity and investigation bindings
+
+`profile.json` may carry a stable `"id"` next to its `"name"` (both optional):
+
+```json
+{
+  "id": "neutral",
+  "name": "default",
+  "namespace": "https://example.org/onto#",
+  "version": "1.0.0"
+}
+```
+
+When `id` is absent, a slug of `name` is used; with no `profile.json` at all the
+identity is `neutral` with source `core`. The GUI shows this identity in the
+status bar, dashboard and settings page.
+
+An investigation may carry an optional top-level `profile` block recording
+which profile produced it:
+
+```json
+{
+  "identifier": "inv_example",
+  "title": "Example investigation",
+  "profile": {"id": "neutral", "name": "default", "namespace": "https://example.org/onto#", "version": "1.0.0"},
+  "studies": []
+}
+```
+
+Investigations without the block are *unbound* (legacy) and remain usable. The
+block is additive: nothing requires it, and reading it never raises.
+
+Bindings are written only on explicit actions — creating a new investigation in
+the GUI, the Studies page's *Bind to active profile* button, or the batch
+pipeline's opt-in flag:
+
+```bash
+# Record the active profile identity in the generated investigation JSON.
+# Off by default; study output is unchanged either way.
+isa-json-steward-batch --data-root ./data --output-dir ./output --bind-profile
+```
+
+Re-running a conversion without `--bind-profile` is byte-identical to previous
+output.
+
+## ELN archive flow
+
+A ResearchSpace ELN export is not a data root: detect it, materialize it into
+experiment folders, then run the batch pipeline.
+
+```bash
+# 1. Detect the input kind (reports and exits; add --json for scripts)
+python -m utils.batch --data-root "path/to/export" --detect-only
+
+# 2. Materialize the archive into a staging tree of experiment folders
+python -m utils.batch.eln_archive --archive "path/to/export" --staging ./staging
+
+# 3. Run the batch pipeline on the materialized folders
+python -m utils.batch --data-root ./staging --output-dir ./output --profile ./path/to/profile/
+```
+
+Detection is generic and works without a profile. The importer writes one
+folder per record (`<docId>_<slug>` with neutral defaults), copies attachments
+under `attachments/`, and writes a `<folder>.eln.json` sidecar holding the
+extracted conditions that the generator merges into studies.
+
 ## Directory Initialization
 
 The directory structure is managed by [`utils/directory_manager.py`](../utils/directory_manager.py). On first GUI launch, it creates:
@@ -86,16 +206,23 @@ isa-json-steward-batch --data-root "path/to/data" --output-dir ./output \
 | Option | Description |
 |--------|-------------|
 | `--data-root` *(required)* | Root directory containing experiment folders (named `E1`, `E2`, …) |
-| `--output-dir` *(required)* | Output directory for the processed investigation |
-| `--profile` | Path to a domain profile directory; defaults to the built-in `config/` |
+| `--output-dir` *(required unless `--detect-only`)* | Output directory for the processed investigation |
+| `--profile` | Path to a domain profile directory; defaults to the built-in neutral `config/` |
 | `--investigation-id` | Investigation identifier (default: from the profile's investigation defaults) |
-| `--inv-inm-path` | Optional path to an existing investigation for material references |
+| `--reference-investigation` | Optional path to an existing investigation whose materials the new studies reference |
+| `--detect-only` | Report the detected input kind (ELN archive, experiment folders, ISA-JSON, profile) and exit |
+| `--json` | With `--detect-only`, print the detection report as JSON |
 | `--skip-conversion` | Skip the file format conversion stage |
 | `--skip-validation` | Skip the validation stage |
 
 The output investigation is written to `{--output-dir}/{investigation_id}/`, and a `processing_report.json` summary is written to `{--output-dir}/`.
 
 ## Running Tests
+
+Core tests are hermetic: they use committed neutral fixtures and never read an
+external profile directory, `investigations/`, or source data.
+[`tests/test_core_is_profile_agnostic.py`](../tests/test_core_is_profile_agnostic.py)
+enforces that no private domain token leaks into core.
 
 ```bash
 # Install with dev dependencies

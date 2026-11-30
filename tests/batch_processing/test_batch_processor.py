@@ -27,12 +27,83 @@ class TestBatchProcessor:
         assert isinstance(batch_processor, BatchProcessor)
         assert batch_processor.investigation_id == "test_inv"
 
-    def test_initialization_with_inv_inm(self):
-        """Test batch processor initialization with inv_inm path."""
-        processor = BatchProcessor(investigation_id="test_inv", inv_inm_path="/path/to/inv_inm")
+    def test_initialization_with_reference_investigation(self):
+        """Test batch processor initialization with a reference investigation."""
+        processor = BatchProcessor(
+            investigation_id="test_inv",
+            reference_investigation="/path/to/reference/investigation.json",
+        )
 
         assert processor.investigation_id == "test_inv"
-        assert processor.inv_inm_path == "/path/to/inv_inm"
+        assert processor.reference_investigation == "/path/to/reference/investigation.json"
+
+
+@pytest.mark.unit
+class TestBindProfileOption:
+    """Profile binding is opt-in and off by default (byte-preserving)."""
+
+    def test_default_is_off(self):
+        assert BatchProcessor().bind_profile is False
+
+    def test_cli_flag_is_opt_in(self):
+        from utils.batch.batch_processor import build_arg_parser
+
+        parser = build_arg_parser()
+        base = ["--data-root", ".", "--output-dir", "out"]
+        assert parser.parse_args(base).bind_profile is False
+        assert parser.parse_args(base + ["--bind-profile"]).bind_profile is True
+
+
+class TestReferenceInvestigation:
+    """The reference investigation accepts a JSON path or the folder layout."""
+
+    def test_direct_json_path(self, tmp_path):
+        from utils.batch.file_organizer import FileOrganizer
+
+        ref = tmp_path / "investigations" / "inv_ref" / "inv_ref.json"
+        ref.parent.mkdir(parents=True)
+        ref.write_text(json.dumps({"studies": []}), encoding="utf-8")
+
+        assert FileOrganizer._resolve_reference_investigation(str(ref)) == ref
+
+    def test_investigation_directory_layout(self, tmp_path):
+        from utils.batch.file_organizer import FileOrganizer
+
+        ref_dir = tmp_path / "investigations" / "inv_ref"
+        ref_dir.mkdir(parents=True)
+        ref = ref_dir / "inv_ref.json"
+        ref.write_text(json.dumps({"studies": []}), encoding="utf-8")
+
+        assert FileOrganizer._resolve_reference_investigation(str(ref_dir)) == ref
+
+    def test_material_references_use_the_reference_id(self, tmp_path):
+        from utils.batch.file_organizer import FileOrganizer
+
+        ref = tmp_path / "inv_ref" / "inv_ref.json"
+        ref.parent.mkdir(parents=True)
+        ref.write_text(
+            json.dumps(
+                {
+                    "studies": [
+                        {
+                            "identifier": "study_1",
+                            "materials": {
+                                "sources": [{"name": "source-a"}],
+                                "samples": [{"name": "sample-a"}],
+                            },
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        investigation = {"studies": [{"identifier": "study_new"}]}
+
+        updated = FileOrganizer().create_material_references(investigation, str(ref))
+
+        refs = updated["studies"][0]["materialReferences"]
+        assert [entry["materialType"] for entry in refs] == ["source", "sample"]
+        assert {entry["investigationId"] for entry in refs} == {"inv_ref"}
 
     def test_process_batch_empty_directory(self, batch_processor, temp_dir):
         """Test processing batch with empty directory."""
@@ -643,7 +714,7 @@ class TestResolveInvestigationFile:
     """WI-7: ``BatchProcessor._resolve_investigation_file`` (DEFECT-1 regression).
 
     Pre-fix, the investigation *directory* was handed to the validators
-    (``Permission denied: 'investigations\\inv_ukf'``).  The resolver must
+    (``Permission denied: 'investigations\\inv_example'``).  The resolver must
     return the JSON *file* inside a directory, pass file paths through
     unchanged, and return unresolvable input as-is (so the validators then
     report a clean "file not found").

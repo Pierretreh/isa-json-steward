@@ -578,7 +578,7 @@ class MaterialsPage(ScrollablePage):
         Searches the name, study id and every factor value, so materials can
         be filtered by treatment / concentration / donor / eye / modifier /
         control_type / time point (the factor categories of converted
-        datasets such as inv_ukf).
+        datasets).
         """
         haystacks = [material.get("name", ""), material.get("_study_id", "")]
         for fv in material.get("factorValues", []):

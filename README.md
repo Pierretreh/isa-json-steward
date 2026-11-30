@@ -39,11 +39,11 @@ python -m utils.batch --data-root ./data --output-dir ./output
 
 # Useful options
 isa-json-steward-batch --data-root ./data --output-dir ./output \
-    --profile ./path/to/profile/ \
-    --investigation-id inv_001 \
-    --inv-inm-path path/to/existing/investigation \
-    --skip-conversion \
-    --skip-validation
+--profile ./path/to/profile/ \
+--investigation-id inv_001 \
+--reference-investigation path/to/existing/investigation \
+--skip-conversion \
+--skip-validation
 
 # Validate ISA-JSON files
 python scripts/isa_json_validation.py path/to/file.json

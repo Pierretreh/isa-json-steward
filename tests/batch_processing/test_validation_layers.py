@@ -562,9 +562,7 @@ class TestTemplateLayer:
         ctx = {
             "classifications": {"E1": {"template": "calcein_assay.json"}},
             "investigation": {
-                "studies": [
-                    {"identifier": "E1", "assays": [facs_assay, calcein_assay]}
-                ]
+                "studies": [{"identifier": "E1", "assays": [facs_assay, calcein_assay]}]
             },
         }
         validator = TemplateValidator(str(TEMPLATES_ROOT))
@@ -582,6 +580,149 @@ class TestTemplateLayer:
         assert result.status == "passed"  # graceful info, never a hard error
         assert result.errors == []
         assert any("no assay templates found" in line for line in result.info)
+
+
+def _calcein_typed_assay(parameter_names=("cell type",)) -> dict:
+    """A calcein assay with the given parameter names present."""
+    return {
+        "measurementType": {
+            "annotationValue": "cell viability assay",
+            "termAccession": "http://purl.obolibrary.org/obo/OBI_0003583",
+        },
+        "processSequence": [
+            {
+                "parameterValues": [
+                    {"category": {"parameterName": {"annotationValue": name}}}
+                    for name in parameter_names
+                ]
+            }
+        ],
+    }
+
+
+def _write_batch_investigation(
+    root: Path,
+    refs: list,
+    studies: dict,
+) -> Path:
+    """Write the batch layout: lightweight ``inv.json`` + ``studies/<id>/study.json``."""
+    root.mkdir(parents=True, exist_ok=True)
+    for study_id, study in studies.items():
+        study_dir = root / "studies" / study_id
+        study_dir.mkdir(parents=True, exist_ok=True)
+        (study_dir / "study.json").write_text(json.dumps(study), encoding="utf-8")
+    inv_file = root / "inv.json"
+    inv_file.write_text(json.dumps({"identifier": "inv", "studies": refs}), encoding="utf-8")
+    return inv_file
+
+
+class TestTemplateLayerBatchPath:
+    """The template layer must run (never silently skip) in the batch layout.
+
+    The batch path validates the *lightweight* investigation index, so the
+    layer has to resolve ``studies/<id>/study.json`` for the assays; the
+    historical failure reported "no assay found — template check skipped"
+    (counted as passed) while nothing was checked.
+    """
+
+    def test_resolves_study_json_and_surfaces_warnings(self, tmp_path):
+        inv_file = _write_batch_investigation(
+            tmp_path / "inv_test",
+            refs=[{"identifier": "study_E1", "filename": "studies/study_E1"}],
+            studies={
+                "study_E1": {
+                    "identifier": "study_E1",
+                    "assays": [_calcein_typed_assay()],
+                }
+            },
+        )
+        validator = TemplateValidator(str(TEMPLATES_ROOT))
+        result = validator.validate(
+            str(inv_file),
+            {
+                "investigation": {"studies": [{"identifier": "study_E1"}]},
+                "classifications": {"E1": {"template": "calcein_assay.json"}},
+            },
+        )
+
+        assert result.status == "passed"  # warnings are non-blocking
+        assert result.errors == []
+        assert result.details["studies_unresolved"] == []
+        assert result.details["assays_checked"] == 1
+        assert result.details["warning_count"] > 0
+        assert result.details["warning_samples"]  # count + samples are reported
+        assert any("not present in assay" in warning for warning in result.warnings)
+        assert any("template check:" in line for line in result.info)
+
+    def test_unresolved_study_is_reported_not_silently_skipped(self, tmp_path):
+        inv_file = _write_batch_investigation(
+            tmp_path / "inv_test",
+            refs=[{"identifier": "study_E9", "filename": "studies/study_E9"}],
+            studies={},  # no studies/study_E9/study.json on disk
+        )
+        validator = TemplateValidator(str(TEMPLATES_ROOT))
+        result = validator.validate(
+            str(inv_file),
+            {
+                "investigation": {"studies": [{"identifier": "study_E9"}]},
+                "classifications": {"E9": {"template": "calcein_assay.json"}},
+            },
+        )
+
+        assert result.status == "passed"
+        assert result.details["studies_unresolved"] == ["study_E9"]
+        assert result.details["assays_checked"] == 0
+        assert any("full study record not found" in line for line in result.info)
+
+    def test_folder_name_identifier_matches_bare_experiment_id(self, tmp_path):
+        """``F1`` resolves a ``study_F1_HUVEC_…`` identifier (loose match)."""
+        study_id = "study_F1_HUVEC_Calcein_n1"
+        inv_file = _write_batch_investigation(
+            tmp_path / "inv_test",
+            refs=[{"identifier": study_id, "filename": f"studies/{study_id}"}],
+            studies={study_id: {"identifier": study_id, "assays": [_calcein_typed_assay()]}},
+        )
+        validator = TemplateValidator(str(TEMPLATES_ROOT))
+        result = validator.validate(
+            str(inv_file),
+            {
+                "investigation": {"studies": [{"identifier": study_id}]},
+                "classifications": {"F1": {"template": "calcein_assay.json"}},
+            },
+        )
+
+        assert result.details["assays_checked"] == 1
+        assert result.details["studies_checked"] == 1
+
+    def test_empty_classifications_still_checks_assays(self, tmp_path):
+        """Without per-experiment classifications the layer infers each template.
+
+        A missing ``classifications`` map must not turn the layer into a no-op:
+        the historical bug counted an unchecked layer as ``passed``.
+        """
+        inv_file = _write_batch_investigation(
+            tmp_path / "inv_test",
+            refs=[{"identifier": "study_E1", "filename": "studies/study_E1"}],
+            studies={
+                "study_E1": {
+                    "identifier": "study_E1",
+                    "assays": [_calcein_typed_assay()],
+                }
+            },
+        )
+        validator = TemplateValidator(str(TEMPLATES_ROOT))
+        result = validator.validate(
+            str(inv_file),
+            {
+                "investigation": {"studies": [{"identifier": "study_E1"}]},
+                "classifications": {},
+            },
+        )
+
+        assert result.status == "passed"
+        assert result.details["assays_checked"] == 1
+        assert result.details["warning_count"] > 0
+        assert any("not present in assay" in warning for warning in result.warnings)
 
 
 # ----------------------------------------------------------------------
@@ -903,24 +1044,20 @@ class TestDataFileLayerResolvesStudyFiles:
         from utils.batch.validation_layers import DataFileLayer
 
         investigation = tmp_path / "inv"
-        study_dir = investigation / "studies" / "study_INM1001"
+        study_dir = investigation / "studies" / "study_STUDY0001"
         study_dir.mkdir(parents=True)
         (study_dir / "files" / "original").mkdir(parents=True)
         (study_dir / "files" / "original" / "image.png").write_bytes(b"\x89PNG")
         full_study = {
-            "identifier": "study_INM1001",
+            "identifier": "study_STUDY0001",
             "assays": [
                 {
-                    "assay_id": "assay_INM1001_microscopy",
-                    "dataFiles": [
-                        {"@id": "#data/1", "name": "image.png", "filename": "image.png"}
-                    ],
+                    "assay_id": "assay_STUDY0001_microscopy",
+                    "dataFiles": [{"@id": "#data/1", "name": "image.png", "filename": "image.png"}],
                 }
             ],
         }
-        (study_dir / "study.json").write_text(
-            json.dumps(full_study), encoding="utf-8"
-        )
+        (study_dir / "study.json").write_text(json.dumps(full_study), encoding="utf-8")
         inv_json = investigation / "inv.json"
         inv_json.write_text(
             json.dumps(
@@ -928,9 +1065,9 @@ class TestDataFileLayerResolvesStudyFiles:
                     "investigation": {
                         "studies": [
                             {
-                                "@id": "#study/study_INM1001",
-                                "identifier": "study_INM1001",
-                                "filename": "studies/study_INM1001",
+                                "@id": "#study/study_STUDY0001",
+                                "identifier": "study_STUDY0001",
+                                "filename": "studies/study_STUDY0001",
                                 "title": "stub",
                             }
                         ]

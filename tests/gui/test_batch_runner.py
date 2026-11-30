@@ -55,7 +55,7 @@ class TestBatchConfig:
         assert cfg.output_dir == ""
         assert cfg.investigation_id == "inv_default"
         assert cfg.templates_root == ""
-        assert cfg.inv_inm_path == ""
+        assert cfg.reference_investigation == ""
         assert cfg.skip_conversion is True
         assert cfg.skip_validation is True
 

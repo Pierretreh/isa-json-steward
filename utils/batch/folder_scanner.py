@@ -198,9 +198,7 @@ def resolve_folder_selection(
 
     candidates: list[Path] = []
     if root.exists() and root.is_dir():
-        candidates = [
-            p for p in sorted(root.iterdir()) if p.is_dir() and pattern.match(p.name)
-        ]
+        candidates = [p for p in sorted(root.iterdir()) if p.is_dir() and pattern.match(p.name)]
 
     by_name: dict[str, Path] = {p.name.lower(): p for p in candidates}
     by_num: dict[str, Path] = {}
@@ -217,8 +215,8 @@ def resolve_folder_selection(
         if key in by_name:
             return by_name[key]
         # Generic capture-group id: ``E105`` for the default ``^E(\\d+)``
-        # pattern, but also profile overrides such as ``INM81930`` for
-        # ``^(INM\\d+)`` (a materialized ELN record folder).  The group value
+        # pattern, but also profile overrides such as ``PRJ81930`` for
+        # ``^(PRJ\\d+)`` (a materialized ELN record folder).  The group value
         # is matched case-insensitively so a lower-case id spec still works.
         if key in by_num_lower:
             return by_num_lower[key]
@@ -250,19 +248,17 @@ def resolve_folder_selection(
             selected_names.add(hit.name)
         else:
             unknown.append(spec)
-            suggestions[spec] = difflib.get_close_matches(
-                spec, list(by_name), n=3, cutoff=0.6
-            )
+            suggestions[spec] = difflib.get_close_matches(spec, list(by_name), n=3, cutoff=0.6)
 
     if not specs:
         # Exclusions only: keep everything else.
         return [p for p in candidates if p not in excluded_dirs], [], {}
 
-    return [
-        p
-        for p in candidates
-        if p.name in selected_names and p not in excluded_dirs
-    ], unknown, suggestions
+    return (
+        [p for p in candidates if p.name in selected_names and p not in excluded_dirs],
+        unknown,
+        suggestions,
+    )
 
 
 class FolderScanner:

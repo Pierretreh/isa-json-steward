@@ -936,17 +936,46 @@ class TemplateValidator:
         self._root = Path(templates_root) if templates_root else None
         self._index: Optional[Dict[str, Dict[str, Any]]] = None
 
+    #: Comment names that carry an experiment/folder identifier on a study.
+    _EXP_ID_COMMENT_NAMES = frozenset({"Experiment ID", "Original folder name", "ELN folder"})
+
     def validate(self, investigation_path: str, ctx: Dict[str, Any]) -> LayerResult:
-        """Check every classified assay against its template."""
+        """Check every classified assay against its template.
+
+        Two passes guarantee the layer is never a silent no-op:
+
+        1. **classification-driven** — each ``classifications`` entry is bound
+           to its study (by identifier, then by study/assay comments) and every
+           assay is compared with its own template;
+        2. **coverage** — every study the classifier did not cover is still
+           checked against the template *inferred* from its own assays.
+
+        All findings are **Warnings** (``status`` stays ``passed``): a template
+        mismatch is a curation signal, not a structural defect.  The counts are
+        always recorded in ``details`` (``assays_checked``, ``warning_count``,
+        ``warning_samples``, ``studies_unresolved``) so a report consumer sees
+        exactly what ran and what it found — the historical bug was a layer that
+        reported ``passed`` after silently skipping every study.
+        """
         index = self._index_templates()
         classifications = ctx.get("classifications") or {}
         investigation = ctx.get("investigation")
         investigation = investigation if isinstance(investigation, dict) else {}
         studies = [s for s in (investigation.get("studies") or []) if isinstance(s, dict)]
+        investigation_dir = Path(investigation_path).parent
 
         warnings: List[str] = []
         info: List[str] = []
-        details: Dict[str, Any] = {"templates_checked": 0}
+        details: Dict[str, Any] = {
+            "templates_checked": 0,
+            "studies_total": len(studies),
+            "studies_checked": 0,
+            "assays_checked": 0,
+            "assays_unmatched": 0,
+            "studies_unresolved": [],
+            "warning_count": 0,
+            "warning_samples": [],
+        }
 
         if not index:
             info.append("no assay templates found — template compliance check skipped")
@@ -958,49 +987,132 @@ class TemplateValidator:
                 info=info,
                 details=details,
             )
+        if not studies:
+            info.append("investigation has no studies — template check skipped")
+            return _make_result(
+                self.layer,
+                self.name,
+                blocking=False,
+                warnings=warnings,
+                info=info,
+                details=details,
+            )
 
+        checked_study_ids: Set[str] = set()
+
+        # -- pass 1: classification-driven ---------------------------------
         for exp_id, meta in classifications.items():
-            template_name = str(meta.get("template") or "")
+            template_name = str((meta or {}).get("template") or "")
             study = self._find_study(studies, exp_id)
             if study is None:
                 info.append(f"{exp_id}: no study found — template check skipped")
                 continue
-            # Lightweight study references carry no assays; resolve the full
-            # ``studies/<id>/study.json`` (defect S11) before reading them.
-            study = self._resolve_full_study(study, Path(investigation_path).parent)
-            assays = [a for a in (study.get("assays") or []) if isinstance(a, dict)]
-            if not assays:
-                info.append(f"{exp_id}: no assay found — template check skipped")
-                continue
-            default_template = index.get(template_name) or index.get(
-                Path(template_name).stem
+            covered = self._check_study(
+                str(exp_id),
+                study,
+                index,
+                investigation_dir,
+                template_name,
+                warnings,
+                info,
+                details,
             )
-            if default_template is None:
-                info.append(
-                    f"{exp_id}: template '{template_name}' not in templates root — "
-                    "template check skipped"
-                )
-                continue
+            if covered:
+                checked_study_ids.add(covered)
 
-            # Validate EACH assay against ITS OWN template (Group-2 defect 13):
-            # a study can carry fluorescence + microscopy + documentation, and
-            # comparing them all to the study-level (first-assay) template
-            # produced false parameter/attachment warnings.
-            for assay in assays:
-                template = self._template_for_assay(assay, index, default_template)
-                if template is None:
-                    info.append(
-                        f"{exp_id}: no template for assay "
-                        f"'{self._assay_type_key(assay) or '?'}' — skipped"
-                    )
-                    continue
-                details["templates_checked"] += 1
-                warnings.extend(
-                    self._assay_template_warnings(exp_id, assay, template)
+        # -- pass 2: coverage fallback -------------------------------------
+        # A study the classifier did not cover (no/partly-keyed classifications)
+        # is still checked against the template inferred from its own assays.
+        for study in studies:
+            sid = str(study.get("identifier") or "")
+            if sid and sid in checked_study_ids:
+                continue
+            self._check_study(
+                sid,
+                study,
+                index,
+                investigation_dir,
+                "",
+                warnings,
+                info,
+                details,
+            )
+
+        details["warning_count"] = len(warnings)
+        details["warning_samples"] = list(warnings[:10])
+        if details["assays_checked"]:
+            info.append(
+                "template check: {} assay(s) across {} study/studies, "
+                "{} warning(s) (non-blocking)".format(
+                    details["assays_checked"],
+                    details["studies_checked"],
+                    len(warnings),
                 )
+            )
+        if details["studies_unresolved"]:
+            info.append(
+                "template check could not load the full study record for: "
+                + ", ".join(details["studies_unresolved"])
+            )
         return _make_result(
             self.layer, self.name, blocking=False, warnings=warnings, info=info, details=details
         )
+
+    def _check_study(
+        self,
+        exp_id: str,
+        study: Dict[str, Any],
+        index: Dict[str, Dict[str, Any]],
+        investigation_dir: Path,
+        template_name: str,
+        warnings: List[str],
+        info: List[str],
+        details: Dict[str, Any],
+    ) -> Optional[str]:
+        """Validate one study's assays; returns the study id it covered.
+
+        ``template_name`` is the classifier's template for the experiment (``""``
+        when the study is only reached through the coverage pass, in which case
+        each assay's own type decides its template).
+        """
+        sid = str(study.get("identifier") or exp_id)
+        label = exp_id or sid
+        # Lightweight study references carry no assays; resolve the full
+        # ``studies/<id>/study.json`` (defect S11) before reading them.
+        resolved = self._resolve_full_study(study, investigation_dir)
+        assays = [a for a in (resolved.get("assays") or []) if isinstance(a, dict)]
+        if not assays:
+            if resolved is study:
+                # Neither the reference nor ``studies/<id>/study.json`` yielded a
+                # full record.  Surface it instead of reporting a clean pass.
+                details["studies_unresolved"].append(sid)
+                info.append(
+                    f"{label}: full study record not found "
+                    f"(studies/{sid}/study.json) — template check skipped"
+                )
+            else:
+                info.append(f"{label}: no assay found — template check skipped")
+            return sid
+
+        default_template = index.get(template_name) or index.get(Path(template_name).stem)
+        # Validate EACH assay against ITS OWN template (Group-2 defect 13):
+        # a study can carry fluorescence + microscopy + documentation, and
+        # comparing them all to the study-level (first-assay) template
+        # produced false parameter/attachment warnings.
+        for assay in assays:
+            template = self._template_for_assay(assay, index, default_template)
+            if template is None:
+                details["assays_unmatched"] += 1
+                info.append(
+                    f"{label}: no template for assay "
+                    f"'{self._assay_type_key(assay) or '?'}' — skipped"
+                )
+                continue
+            details["templates_checked"] += 1
+            details["assays_checked"] += 1
+            warnings.extend(self._assay_template_warnings(label, assay, template))
+        details["studies_checked"] += 1
+        return sid
 
     # -- helpers ----------------------------------------------------------
 
@@ -1022,51 +1134,126 @@ class TemplateValidator:
         return index
 
     @staticmethod
-    def _resolve_full_study(
-        study: Dict[str, Any], investigation_dir: Path
-    ) -> Dict[str, Any]:
-        """Load ``studies/<id>/study.json`` for a lightweight study stub."""
+    def _resolve_full_study(study: Dict[str, Any], investigation_dir: Path) -> Dict[str, Any]:
+        """Load ``studies/<id>/study.json`` for a lightweight study stub.
+
+        Returns *study* unchanged when no full record can be found, so callers
+        can tell "lightweight stub" (``resolved is study``) apart from a loaded
+        record — the template layer reports the unresolved case explicitly
+        instead of silently passing.
+        """
         full_fields = ("assays", "materials", "protocols", "processSequence")
-        if any(field in study for field in full_fields):
+        # Truthiness (not key presence): a stub carrying ``"assays": []`` must
+        # still be resolved, otherwise the layer sees zero assays and skips.
+        if any(study.get(field) for field in full_fields):
             return study
-        study_id = study.get("identifier") or study.get("@id", "")
-        candidates = []
-        filename = study.get("filename", "")
+
+        identifiers = [
+            str(study.get("identifier") or ""),
+            str(study.get("@id", "")).rsplit("/", 1)[-1],
+        ]
+        candidates: List[Path] = []
+        filename = str(study.get("filename") or "")
         if filename:
             candidates.append(Path(filename))
-        if study_id:
-            candidates.append(Path("studies") / study_id / "study.json")
+            if not filename.lower().endswith(".json"):
+                candidates.append(Path(filename + ".json"))
+            candidates.append(Path(filename) / "study.json")
+        for identifier in identifiers:
+            if identifier:
+                candidates.append(Path("studies") / identifier / "study.json")
+
+        def _load(path: Path) -> Optional[Dict[str, Any]]:
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    loaded = json.load(handle)
+            except (OSError, json.JSONDecodeError):
+                return None
+            return loaded if isinstance(loaded, dict) else None
+
         for candidate in candidates:
             study_file = (investigation_dir / candidate).resolve()
             if study_file.is_file():
-                try:
-                    with open(study_file, "r", encoding="utf-8") as handle:
-                        full_study = json.load(handle)
-                except (OSError, json.JSONDecodeError):
-                    return study
-                if isinstance(full_study, dict):
-                    return full_study
+                loaded = _load(study_file)
+                if loaded is not None:
+                    return loaded
+
+        # Case-insensitive directory fallback (identifier casing drift between
+        # the classifier and the on-disk studies/<id> folder).
+        studies_dir = investigation_dir / "studies"
+        wanted = {identifier.lower() for identifier in identifiers if identifier}
+        if wanted and studies_dir.is_dir():
+            for directory in sorted(studies_dir.iterdir()):
+                if not directory.is_dir() or directory.name.lower() not in wanted:
+                    continue
+                loaded = _load(directory / "study.json")
+                if loaded is not None:
+                    return loaded
         return study
 
-    @staticmethod
-    def _find_study(studies: List[Dict[str, Any]], exp_id: str) -> Optional[Dict[str, Any]]:
+    @classmethod
+    def _find_study(cls, studies: List[Dict[str, Any]], exp_id: str) -> Optional[Dict[str, Any]]:
         # The study identifier is prefixed ("study_E10") while the classifier's
         # exp_id is bare ("E10"); match both forms (Group 10 defect 7) so the
-        # template check is not skipped for every experiment.
-        candidate_ids = {exp_id, f"study_{exp_id}"}
+        # template check is not skipped for every experiment.  Comparison is
+        # case-insensitive and also accepts a folder-name identifier
+        # ("F1_HUVEC_…") against a bare one ("F1"), because the classifier's
+        # key and the generated study identifier are derived by different code.
+        target = str(exp_id or "").strip()
+        if not target:
+            return None
+        variants = {target.lower(), f"study_{target}".lower()}
         for study in studies:
-            ident = str(study.get("identifier") or "")
-            if ident in candidate_ids:
+            ident = str(study.get("identifier") or "").strip()
+            if ident and ident.lower() in variants:
                 return study
+        # Loose identifier match: "F1" against a folder-name identifier
+        # ("study_F1_HUVEC_Calcein_…") or the reverse.
+        for study in studies:
+            ident = str(study.get("identifier") or "").strip()
+            if ident and cls._ids_match(ident, target):
+                return study
+        # Study-level identifier comments ("Experiment ID", "Original folder
+        # name", "ELN folder").
+        for study in studies:
+            for comment in study.get("comments") or []:
+                if not isinstance(comment, dict):
+                    continue
+                if comment.get("name") not in cls._EXP_ID_COMMENT_NAMES:
+                    continue
+                if cls._ids_match(comment.get("value"), target):
+                    return study
+        # Assay-level "Experiment ID" / "Assay type" comments.
         for study in studies:
             for assay in study.get("assays") or []:
+                if not isinstance(assay, dict):
+                    continue
                 for comment in assay.get("comments") or []:
-                    if (
-                        comment.get("name") in ("Experiment ID", "Assay type")
-                        and str(comment.get("value")) == exp_id
-                    ):
+                    if not isinstance(comment, dict):
+                        continue
+                    if comment.get("name") not in ("Experiment ID", "Assay type"):
+                        continue
+                    if cls._ids_match(comment.get("value"), target):
                         return study
         return None
+
+    @staticmethod
+    def _ids_match(value: Any, target: str) -> bool:
+        """Compare two experiment/study identifiers loosely.
+
+        Case-insensitive, ``study_``-prefix agnostic, and folder-name tolerant
+        (``"F1"`` matches ``"F1_HUVEC_Calcein_…"`` and vice versa).
+        """
+        text = str(value or "").strip()
+        if not text or not target:
+            return False
+        low_target = target.strip().lower()
+        low_text = text.lower()
+        if low_text in {low_target, f"study_{low_target}"}:
+            return True
+        if low_target in {low_text, f"study_{low_text}"}:
+            return True
+        return low_text.startswith(low_target + "_") or low_target.startswith(low_text + "_")
 
     @staticmethod
     def _first_assay(study: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1147,10 +1334,7 @@ class TemplateValidator:
         accession = (assay.get("measurementType") or {}).get("termAccession")
         if accession:
             for template in index.values():
-                if (
-                    (template.get("measurementType") or {}).get("termAccession")
-                    == accession
-                ):
+                if (template.get("measurementType") or {}).get("termAccession") == accession:
                     return template
         return default
 
@@ -1178,9 +1362,7 @@ class TemplateValidator:
             if not pname:
                 continue
             if pname.lower() not in present_names:
-                warnings.append(
-                    f"{exp_id}: template parameter '{pname}' not present in assay"
-                )
+                warnings.append(f"{exp_id}: template parameter '{pname}' not present in assay")
                 continue
             unit_accession = (param.get("unit") or {}).get("termAccession")
             if not unit_accession:

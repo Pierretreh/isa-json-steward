@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from utils.config_loader import get_profile
+from utils.config_loader import get_profile, match_organism_hint
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -79,6 +79,7 @@ def open_file_with_retry(
                     e,
                 )
     raise last_err  # type: ignore[misc]
+
 
 # ---------------------------------------------------------------------------
 # Excel (XLSX/XLSM) structure helpers — shared single source of truth for
@@ -1032,27 +1033,22 @@ class MetadataExtractor:
         summary["file_count"] = len(fcs_files)
         summary["per_file"] = per_file
 
-        # Organism hints harvested from FCS file names AND subfolder names:
-        # Freiburg flow files are named after their tissue (``poriceRetina``
-        # / ``PorcineRetina`` -> porcine, ``MZ`` / ``HRMVEC`` -> human), and
-        # porcine experiments are often organised under subfolders named
-        # after the tissue (``Explant`` / ``Insert`` / ``Augenbecher`` /
-        # ``Retina`` -> porcine).  Callers (e.g. the ISA generator) can
-        # override the default "human" organism with this.
+        # Organism hints are profile vocabulary: an ordered list of
+        # ``{organism, keywords}`` rules (``profile.json`` ->
+        # ``organism_hints``) matched against subfolder and FCS file names,
+        # first match wins.  With no profile block no hints are harvested and
+        # callers keep their own default organism.
+        try:
+            hint_rules = get_profile().get_organism_hints()
+        except Exception:  # pragma: no cover - defensive
+            hint_rules = []
         organism_hints: List[str] = []
-        porcine_tokens = ("porice", "porcine", "explant", "insert", "augenbecher")
-        human_tokens = ("mz", "hrmvec")
 
         def _hint_for(name: str) -> Optional[str]:
-            n = name.lower()
-            if any(tok in n for tok in porcine_tokens):
-                return "porcine"
-            if any(tok in n for tok in human_tokens):
-                return "human"
-            return None
+            return match_organism_hint(name, hint_rules)
 
-        # Subfolder names first (they carry the strongest tissue signal for
-        # porcine experiments, e.g. "Explant" / "Insert" / "Retina").
+        # Subfolder names first (they carry the strongest organism signal when
+        # an experiment is organised below organism/tissue-named subfolders).
         try:
             for sub in folder.iterdir():
                 if sub.is_dir():
@@ -1075,7 +1071,7 @@ class MetadataExtractor:
         condition_strings: List[str] = []
         for fp in fcs_files:
             stem = fp.stem
-            # Strip a leading "prefix_DATE_" block (e.g. "poriceRetina_JP_130125_").
+            # Strip a leading "prefix_DATE_" block (e.g. "Tissue_AB_130125_").
             m = re.match(r"^[^_]+_(?:[A-Za-z]{1,3}_)?\d{6}_(.*)$", stem)
             cond = m.group(1).strip() if m else stem
             # Trim a trailing "_Filter..." / "_Laenger..." analysis suffix.

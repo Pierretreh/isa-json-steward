@@ -295,8 +295,8 @@ class FilesPage(ScrollablePage):
         """Populate the file tree with current files.
 
         Studies with canonical ``files/original/`` + ``files/converted/`` sets
-        (converted datasets such as inv_ukf) render as two file-set groups so
-        the original/converted distinction is visible; GUI-managed studies
+        (converted datasets such as inv_example) render as two file-set groups
+        so the original/converted distinction is visible; GUI-managed studies
         keep the entity (assay/process) grouping.
         """
         self.file_tree.clear()
@@ -441,7 +441,7 @@ class FilesPage(ScrollablePage):
     def _collect_file_sets(self, investigation_id: str, study_id: str) -> list:
         """Scan the study's physical ``files/original`` + ``files/converted`` sets.
 
-        Converted datasets (e.g. inv_ukf) keep the two sets next to
+        Converted datasets (e.g. inv_example) keep the two sets next to
         study.json; the ISA-JSON dataFiles only reference the originals, so
         the converted outputs and their ``*_metadata.json`` sidecars are
         discovered here and cross-linked to assay/sample records by name.
@@ -464,9 +464,9 @@ class FilesPage(ScrollablePage):
             set_dir = files_dir / set_key
             if not set_dir.is_dir():
                 continue
-            # rglob: inv_inm keeps attachment originals under
+            # rglob: converted datasets keep attachment originals under
             # files/original/attachments/, so a flat iterdir() reported
-            # "Original Files (0)" for every INM study.
+            # "Original Files (0)" for every study with nested attachments.
             for path in sorted(set_dir.rglob("*")):
                 if not path.is_file():
                     continue
@@ -505,20 +505,16 @@ class FilesPage(ScrollablePage):
                         if link.get("source_name"):
                             row["source_name"] = link["source_name"]
                             # The source may be a nested attachment
-                            # ("attachments/x.xlsx") in inv_inm.
-                            row["isa_link_text"] = (
-                                self._isa_link_text(link["source_name"])
-                                or self._isa_link_text(
-                                    "attachments/" + link["source_name"]
-                                )
-                            )
+                            # ("attachments/x.xlsx") in converted datasets.
+                            row["isa_link_text"] = self._isa_link_text(
+                                link["source_name"]
+                            ) or self._isa_link_text("attachments/" + link["source_name"])
                 else:
                     # ISA dataFiles name the nested attachment path
                     # ("attachments/x.xlsx"); fall back to the bare name for
-                    # flat datasets (inv_ukf).
-                    row["isa_link_text"] = (
-                        self._isa_link_text(relative)
-                        or self._isa_link_text(path.name)
+                    # flat datasets.
+                    row["isa_link_text"] = self._isa_link_text(relative) or self._isa_link_text(
+                        path.name
                     )
                 rows.append(row)
 
@@ -546,9 +542,7 @@ class FilesPage(ScrollablePage):
             # (file_type is a family such as "excel", not the extension).
             source_file = str(data.get("source_file", "") or "")
             source_name = (
-                Path(source_file).name
-                if source_file
-                else (f"{base}.{ext}" if ext else base)
+                Path(source_file).name if source_file else (f"{base}.{ext}" if ext else base)
             )
             note_bits = [
                 str(conv.get("note", "") or ""),
