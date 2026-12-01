@@ -32,6 +32,21 @@ Golden screenshots for [`tests/gui/test_visual_regression.py`](../test_visual_re
   baseline PNGs keep the documented policy: skip locally, fail in CI on a
   platform that owns a committed set.
 
+## Provisional status (current)
+
+The `*_windows.png` files currently committed here are **provisional
+dev-box captures** (Windows 11, local font stack), not the canonical
+CI-runner set. Their `fingerprint_windows.json` sidecar has been **removed**
+on purpose, so the set sits in the documented pre-fingerprint transitional
+state: comparisons are **skipped everywhere under legacy amnesty** (CI
+included) until a canonical set is produced. Do not re-record a local
+fingerprint to un-skip them.
+
+To make the visual tests a real gate again, run the one-time canonical
+refresh below: the `visual-baselines` `workflow_dispatch` job captures on the
+CI runners and emits `fingerprint_<os>.json`; download, review, and commit
+the artifact. Only then do the comparisons run strictly.
+
 ## Canonical refresh (CI-runner baselines) — the sanctioned path
 
 Baselines are canonical when captured **on the CI runners**; runner font

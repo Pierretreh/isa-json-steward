@@ -39,10 +39,18 @@ def _is_link_like(path: Path) -> bool:
         return True
     if os.name == "nt":
         try:
-            attrs = os.lstat(path).st_file_attributes
+            st = os.lstat(path)
         except OSError:
             return False
-        return bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        # ``st_file_attributes`` (and the ``stat.FILE_ATTRIBUTE_*``
+        # constants) are Windows-only and absent from typeshed on other
+        # platforms, so CI's Linux mypy rejects direct attribute access.
+        # ``getattr`` keeps the Windows semantics identical while typing
+        # cleanly cross-platform (the values are only consulted below when
+        # ``os.name == "nt"``, i.e. where they really exist).
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_point = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        return bool(attrs & reparse_point)
     return False
 
 
