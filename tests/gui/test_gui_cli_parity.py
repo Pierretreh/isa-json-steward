@@ -126,26 +126,20 @@ class TestGuiCliOutputParity:
         direct_studies = sorted((out_direct / investigation_id / "studies").glob("*/study.json"))
         worker_studies = sorted((out_worker / investigation_id / "studies").glob("*/study.json"))
         assert direct_studies, "direct run produced no studies"
-        assert [p.parent.name for p in direct_studies] == [
-            p.parent.name for p in worker_studies
-        ]
+        assert [p.parent.name for p in direct_studies] == [p.parent.name for p in worker_studies]
         for direct_study, worker_study in zip(direct_studies, worker_studies):
             direct_data = json.loads(direct_study.read_text(encoding="utf-8"))
             worker_data = json.loads(worker_study.read_text(encoding="utf-8"))
-            assert _normalize_json(direct_data) == _normalize_json(worker_data), (
-                f"study drift for {direct_study.parent.name}"
-            )
+            assert _normalize_json(direct_data) == _normalize_json(
+                worker_data
+            ), f"study drift for {direct_study.parent.name}"
 
         # --- investigation JSON parity -----------------------------------
         direct_inv = json.loads(
-            (out_direct / investigation_id / f"{investigation_id}.json").read_text(
-                encoding="utf-8"
-            )
+            (out_direct / investigation_id / f"{investigation_id}.json").read_text(encoding="utf-8")
         )
         worker_inv = json.loads(
-            (out_worker / investigation_id / f"{investigation_id}.json").read_text(
-                encoding="utf-8"
-            )
+            (out_worker / investigation_id / f"{investigation_id}.json").read_text(encoding="utf-8")
         )
         assert _normalize_json(direct_inv) == _normalize_json(worker_inv)
         assert _normalize_json(direct_inv.get("studies")) == _normalize_json(

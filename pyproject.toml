@@ -113,7 +113,12 @@ config = ["*.json"]
 
 [tool.black]
 line-length = 100
-target-version = ["py311", "py312"]
+# Format for the OLDEST supported interpreter only (requires-python = ">=3.11").
+# A py312 entry here lets Black emit PEP 701 f-strings (same-quote nesting),
+# which the Python 3.11 CI runner cannot parse — Black's AST safety check then
+# fails the hook.  Pre-commit's Black hook environment may itself run an older
+# interpreter than the target, so never list a version newer than the minimum.
+target-version = ["py311"]
 include = '\.pyi?$'
 exclude = '''
 /(
