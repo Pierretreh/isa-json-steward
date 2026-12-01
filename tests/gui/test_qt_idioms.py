@@ -1,6 +1,6 @@
 """pytest-qt idiom tests (P1-3) and the ``agent`` harness demo.
 
-plans/agent-gui-observability.md section 3.3: exercises ``qtbot.waitSignal``,
+AGENTS.md section 9 (testing conventions): exercises ``qtbot.waitSignal``,
 ``qtbot.waitUntil``, ``qtbot.captureExceptions``, ``qtbot.mouseClick`` and
 ``qtbot.screenshot`` (pytest-qt >= 4.4) as the reference idioms for GUI
 tests, and demonstrates the shared ``agent`` fixture from

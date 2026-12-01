@@ -3,7 +3,7 @@ Logging configuration for the ISA Data Steward GUI application.
 
 This module provides centralized logging configuration for the application.
 
-Additive P1-1 integration (plans/agent-gui-observability.md section 2.5):
+Additive P1-1 integration (AGENTS.md section 7):
 :class:`JsonlEventHandler` forwards log records into the structured JSONL
 GUI-event stream (schema ``isa-gui/event/1``) and :func:`setup_gui_event_log`
 wires that stream up.  The ``gui`` package is imported lazily inside

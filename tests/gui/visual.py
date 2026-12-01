@@ -1,12 +1,12 @@
 """Visual-regression capture/compare helpers (P2-2, Batch C1).
 
 Golden screenshots per (page, theme), compared with a Pillow diff.  The
-pinned design lives in ``plans/gui-usability-improvements.md`` (P2-2):
+compare/refresh policy lives in ``tests/gui/baselines/README.md`` (P2-2):
 
 * **Storage:** ``tests/gui/baselines/<page>_<theme>_<platform>.png`` -- one
   baseline per page id x theme, keyed by platform suffix (``windows`` /
   ``linux`` / ``macos``) because offscreen rasterization differs across
-  OS/font stacks (the plan's stated flake risk).
+  OS/font stacks (a documented flake risk).
 * **Capture:** :func:`capture_page` drives the real ``MainWindow`` at a
   pinned window size (1280x800) with the pinned font env (X-2) and grabs
   through :func:`gui.agent_tools.screenshot.gui_screenshot` with a fixed
@@ -62,7 +62,7 @@ Determinism contract for :func:`capture_page` (why each step exists):
   compared.
 
 Thresholds are pinned constants on purpose -- tune them here (and re-read
-the plan) rather than per-test.
+the baselines README) rather than per-test.
 """
 
 from __future__ import annotations
@@ -93,7 +93,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 BASELINE_DIR = Path(__file__).resolve().parent / "baselines"
 DIFF_DIR = REPO_ROOT / "reports" / "visual_diff"
 
-#: Env gate that (re)generates baselines instead of comparing (plan P2-2).
+#: Env gate that (re)generates baselines instead of comparing (P2-2).
 UPDATE_ENV = "ISA_STEWARD_UPDATE_BASELINES"
 
 #: Env gate that forces a comparison even when the recorded baseline
@@ -137,7 +137,7 @@ PAGE_IDS = (
 
 KNOWN_PLATFORMS = ("windows", "linux", "macos")
 
-# Pinned comparison tolerance (plan P2-2 step 2: "fail when differing-pixel
+# Pinned comparison tolerance (P2-2: "fail when differing-pixel
 # ratio > threshold (start ~0.5%) or mean channel delta > small epsilon").
 #: A pixel counts as differing when any channel delta exceeds this.
 PIXEL_DELTA_THRESHOLD = 1

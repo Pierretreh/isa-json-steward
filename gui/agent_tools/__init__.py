@@ -6,7 +6,7 @@ unique widget IDs, widget-tree dumps, screenshots (with set-of-marks
 annotation), crash/event diagnostics, and a headless runtime plus CLI
 (``python -m gui.agent_tools ...``).
 
-Public API (design: plans/agent-gui-observability.md):
+Public API (design: AGENTS.md sections 6-8):
 
 - :mod:`gui.agent_tools.ids`        -- ``set_test_id`` / ``get_test_id`` /
   ``find_by_test_id`` / ``WidgetIdError`` (dependency-light, safe to import

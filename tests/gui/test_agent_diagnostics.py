@@ -1,6 +1,6 @@
 """Crash-bundle / event-log / annotated-screenshot tests (P1-1, P1-2).
 
-Acceptance criteria from plans/agent-gui-observability.md section 5:
+Acceptance criteria in AGENTS.md sections 6-8:
 
 - P1-1 crash: a raise inside a notify()-dispatched slot writes a crash bundle
   with ``exception.json``/``widget_tree.json``/``screenshot.png``/

@@ -1,7 +1,7 @@
 """
 Set-of-marks annotated screenshots (P1-2).
 
-plans/agent-gui-observability.md sections 2.4 and 2.6:
+AGENTS.md sections 6 and 8:
 
 - Badge order is DFS widget-tree order, numbered from 1; only widgets with a
   ``testId``, non-empty geometry, and visible relative to the captured root

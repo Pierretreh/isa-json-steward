@@ -1,9 +1,9 @@
 # AGENTS.md — isa-json-steward
 
 Guidance for AI coding agents working on this repository. GUI-specific
-detail lives in [`gui/AGENTS.md`](gui/AGENTS.md). The authoritative design
-spec for agent tooling is
-[`plans/agent-gui-observability.md`](plans/agent-gui-observability.md).
+detail lives in [`gui/AGENTS.md`](gui/AGENTS.md). The authoritative
+reference for the agent observability toolkit is this file's sections 6-8
+(observability toolkit, crash & event artifacts, MCP tools).
 
 ## 1. Project at a glance
 
@@ -24,7 +24,7 @@ verification and SHACL-based validation. Entry points: `isa-json-steward-gui`
 | `tests/` | pytest suite; GUI tests in `tests/gui/` |
 | `config/` | JSON configuration (settings, assay types, people, profile, …) |
 | `docs/` | Setup and user workflow guides |
-| `plans/` | Design specs (`agent-gui-observability.md`) |
+| `plans/` | Design specs (e.g. `profile-separation-refactor.md`, `finish-batch-pipeline-gaps.md`) |
 | `reports/` | Agent-tool output: widget-tree dumps, screenshots, event logs (gitignored) |
 
 ## 3. Commands
@@ -110,7 +110,7 @@ are NEVER renamed** — they are the QSS style keys (`#sidebar`,
 `#sidebarTitle`, `#sidebarButton`, `#contentArea`, `#contentPage`, `#card`,
 `#formLabel`, `#primaryButton`, `#dangerButton`).
 
-Grammar (section 2.1 of the design plan):
+Grammar (section 5 of this guide):
 
 ```
 testId  := <scope>.<qualifier>.<name>     # exactly 2 or 3 dot-separated segments
@@ -122,7 +122,7 @@ Examples: `page.materials.saveButton`, `page.process_sequence.runButton`,
 `dialog.studyWizard.nextButton`, `sidebar.navButton.materials`,
 `window.main.contentStack`, `statusBar.messageLabel`.
 
-Accessibility convention (P2-3, `plans/gui-usability-improvements.md`):
+Accessibility convention (P2-3; see also [`gui/AGENTS.md`](gui/AGENTS.md) section 5):
 
 - Pass `accessible_name="Save settings"` (sentence-case human phrase —
   **never** the raw `testId`) to `set_test_id()` / the `test_id=`-kwargs of
@@ -463,7 +463,7 @@ returning exactly the 7 tools of section 8.1.
   a stale page list). Never re-baseline to silence an unexplained diff —
   read `reports/visual_diff/<name>.diff.png` first.
 - **Canonical set = CI-runner captures.** Runner font rasterization differs
-  from dev boxes (the plan's stated risk), so the committed set is refreshed
+  from dev boxes (a documented risk), so the committed set is refreshed
   via the manual-dispatch `visual-baselines` workflow job: run it from the
   Actions tab, download the `visual-baselines-<os>` artifact, review the
   PNGs, and commit the platform-keyed files (`*_windows.png` +

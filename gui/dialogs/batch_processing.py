@@ -29,13 +29,14 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from utils.input_detection import detect_input, format_detection
+from utils.input_detection import DEFAULT_EXPERIMENT_PATTERN, detect_input, format_detection
 
 from ..agent_tools.ids import set_test_id
 from ..batch_runner import BatchConfig, BatchWorker
@@ -143,6 +144,33 @@ class BatchProcessingDialog(QDialog):
         data_root_row.addWidget(browse_data_btn)
         form.addRow("Data root", data_root_row)
 
+        # Experiment-folder pattern (prefilled from the profile).  Materialized
+        # ELN folders need an override such as ``^([A-Za-z]*\d+)``; a blank
+        # value keeps the profile/default pattern.
+        self.experiment_pattern_edit = QLineEdit()
+        set_test_id(
+            self.experiment_pattern_edit,
+            "dialog.batchProcessing.experimentPatternField",
+            accessible_name="Experiment folder pattern",
+        )
+        self.experiment_pattern_edit.setPlaceholderText(
+            r"Regular expression matched against top-level folder names, e.g. "
+            r"^(EXP\d+); leave the default for profile-driven folders."
+        )
+        self.experiment_pattern_edit.setAccessibleDescription(
+            "Regular expression identifying experiment folders; blank uses the "
+            "profile/default pattern"
+        )
+        self.experiment_pattern_edit.setToolTip(
+            "Regex matched against top-level folder names to identify experiment "
+            "folders.\n\n"
+            "Prefilled from the active profile's experiment_folder.pattern "
+            f"(neutral default: {DEFAULT_EXPERIMENT_PATTERN}). Materialized ELN "
+            "staging folders start with a document id, so a broader pattern such "
+            "as ^([A-Za-z]*\\d+) is often needed."
+        )
+        form.addRow("Experiment pattern", self.experiment_pattern_edit)
+
         # Automatic "what kind of folder is this?" feedback (bounded, read-only
         # detection; see utils.input_detection).  Placed beside the picker and
         # never blocks: unknown/invalid paths get a neutral message.
@@ -155,12 +183,16 @@ class BatchProcessingDialog(QDialog):
             accessible_name="Detected input kind",
         )
         self.detection_label.setWordWrap(True)
+        # The summary can be long: let the label span the whole form width and
+        # grow vertically instead of being clipped horizontally.
+        self.detection_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.detection_label.setMinimumHeight(self.detection_label.fontMetrics().lineSpacing())
         # Plain text: detection text can contain angle brackets (e.g. <dir>).
         self.detection_label.setTextFormat(Qt.TextFormat.PlainText)
         self.detection_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         set_ui_role(self.detection_label, "muted")
         self.detection_label.setStyleSheet("padding: 2px;")
-        form.addRow("", self.detection_label)
+        form.addRow(self.detection_label)
 
         self.output_dir_edit = QLineEdit()
         set_test_id(
@@ -190,6 +222,52 @@ class BatchProcessingDialog(QDialog):
         )
         self.investigation_id_edit.setPlaceholderText("e.g. inv_default")
         form.addRow("Investigation ID", self.investigation_id_edit)
+
+        # Optional investigation metadata (CLI parity: --investigation-title,
+        # --investigation-description, --partner).  Blank keeps the core
+        # defaults, which is exactly what the CLI does when those flags are
+        # omitted — so an untouched dialog produces identical output.
+        self.investigation_title_edit = QLineEdit()
+        set_test_id(
+            self.investigation_title_edit,
+            "dialog.batchProcessing.investigationTitleField",
+            accessible_name="Investigation title",
+        )
+        self.investigation_title_edit.setPlaceholderText(
+            "Optional; blank uses '<investigation id> Investigation'"
+        )
+        self.investigation_title_edit.setAccessibleDescription(
+            "Investigation title override; blank keeps the core default"
+        )
+        form.addRow("Investigation title", self.investigation_title_edit)
+
+        self.investigation_description_edit = QLineEdit()
+        set_test_id(
+            self.investigation_description_edit,
+            "dialog.batchProcessing.investigationDescriptionField",
+            accessible_name="Investigation description",
+        )
+        self.investigation_description_edit.setPlaceholderText(
+            "Optional; blank uses 'Investigation for <investigation id>'"
+        )
+        self.investigation_description_edit.setAccessibleDescription(
+            "Investigation description override; blank keeps the core default"
+        )
+        form.addRow("Investigation description", self.investigation_description_edit)
+
+        self.partner_edit = QLineEdit()
+        set_test_id(
+            self.partner_edit,
+            "dialog.batchProcessing.partnerField",
+            accessible_name="Partner label",
+        )
+        self.partner_edit.setPlaceholderText(
+            "Optional partner label (written as the 'Partner' investigation comment)"
+        )
+        self.partner_edit.setAccessibleDescription(
+            "Optional partner label written into the investigation comments"
+        )
+        form.addRow("Partner", self.partner_edit)
 
         self.reference_investigation_edit = QLineEdit()
         set_test_id(
@@ -241,6 +319,27 @@ class BatchProcessingDialog(QDialog):
             "byte-identical to previous conversions."
         )
         form.addRow("Options", self.bind_profile_check)
+
+        self.no_link_output_check = QCheckBox("Do not register output in investigations")
+        set_test_id(
+            self.no_link_output_check,
+            "dialog.batchProcessing.noLinkOutputCheck",
+            accessible_name="Do not register output in investigations",
+        )
+        self.no_link_output_check.setAccessibleDescription(
+            "Skip the junction/symlink that exposes the batch output in "
+            "investigations/ (scratch or demo output)"
+        )
+        self.no_link_output_check.setChecked(False)
+        self.no_link_output_check.setToolTip(
+            "Off by default.\n\n"
+            "When on, the batch output is still written to the output directory "
+            "(including its manifests and processing report) but is NOT "
+            "registered/junction-linked into investigations/. Use it for "
+            "scratch or demo output that should not appear in the "
+            "investigation list. Same as the CLI --no-link-output flag."
+        )
+        form.addRow("Options", self.no_link_output_check)
 
         layout.addLayout(form)
 
@@ -339,9 +438,11 @@ class BatchProcessingDialog(QDialog):
         actions.addStretch()
         layout.addLayout(actions)
 
-        # Detection follows the data-root field, debounced so typing a path
-        # never triggers a scan per keystroke; also runs on dialog open.
+        # Detection follows the data-root field and the experiment pattern,
+        # debounced so typing never triggers a scan per keystroke; also runs on
+        # dialog open.
         self.data_root_edit.textChanged.connect(self._schedule_detection)
+        self.experiment_pattern_edit.textChanged.connect(self._schedule_detection)
         self._refresh_detection()
 
         self.error_label = QLabel("")
@@ -428,7 +529,12 @@ class BatchProcessingDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _prefill_from_profile(self) -> None:
-        """Prefill the investigation id from the active profile (main thread)."""
+        """Prefill the investigation id and experiment pattern (main thread).
+
+        The experiment-pattern field is *not* persisted in QSettings: this
+        dialog keeps no settings of its own, so the consistent behaviour is to
+        prefill from the active profile (or the neutral default) on every open.
+        """
         try:
             from utils.config_loader import get_profile
 
@@ -436,9 +542,23 @@ class BatchProcessingDialog(QDialog):
             inv_id = profile.get_investigation_defaults().get("investigation_id", "")
             if inv_id:
                 self.investigation_id_edit.setText(str(inv_id))
+            self.experiment_pattern_edit.setText(self._profile_pattern_text(profile))
         except Exception:
-            # Profile unavailable — fall back to the CLI default.
+            # Profile unavailable — fall back to the CLI defaults.
             self.investigation_id_edit.setText("inv_default")
+            self.experiment_pattern_edit.setText(DEFAULT_EXPERIMENT_PATTERN)
+
+    @staticmethod
+    def _profile_pattern_text(profile) -> str:
+        """Return the profile's experiment-folder pattern text (neutral default)."""
+        getter = getattr(profile, "get_experiment_folder_pattern", None)
+        if not callable(getter):
+            return DEFAULT_EXPERIMENT_PATTERN
+        try:
+            compiled, _group = getter()
+        except Exception:  # noqa: BLE001 - a broken profile must not block the dialog
+            return DEFAULT_EXPERIMENT_PATTERN
+        return getattr(compiled, "pattern", "") or DEFAULT_EXPERIMENT_PATTERN
 
     def _templates_root(self) -> str:
         """Resolve the active profile's assay-templates directory (main thread)."""
@@ -486,6 +606,7 @@ class BatchProcessingDialog(QDialog):
     #: QSS ``uiRole`` used per detected kind (theme-aware, no new objectNames).
     _DETECTION_ROLES = {
         "experiment_folders": "success",
+        "eln_staging": "success",
         "investigation": "success",
         "researchspace_eln": "warning",
         "mixed": "warning",
@@ -536,7 +657,11 @@ class BatchProcessingDialog(QDialog):
             profile = None
 
         try:
-            detection = detect_input(text, profile=profile)
+            detection = detect_input(
+                text,
+                profile=profile,
+                experiment_pattern=self.experiment_pattern_edit.text().strip() or None,
+            )
         except Exception as exc:  # noqa: BLE001 - never crash the dialog
             self._set_detection_message(
                 f"Could not inspect this folder: {exc}",
@@ -555,11 +680,23 @@ class BatchProcessingDialog(QDialog):
         self._set_detection_message(text, tooltip, role)
 
     def _set_detection_message(self, text: str, tooltip: str, role: str) -> None:
-        """Apply *text*/*tooltip* to the detection label with a theme-aware role."""
+        """Apply *text*/*tooltip* to the detection label with a theme-aware role.
+
+        The word-wrapped label spans the form width; QFormLayout does not
+        re-query ``heightForWidth`` after a text change, so the wrapped height
+        is claimed explicitly — otherwise long summaries are clipped.
+        """
         self.detection_label.setText(text)
         self.detection_label.setToolTip(tooltip)
         self.detection_label.setAccessibleDescription(tooltip or text)
         set_ui_role(self.detection_label, role)
+        width = self.detection_label.width()
+        if width <= 0:
+            width = max(self.width() - 48, 320)
+        height = self.detection_label.heightForWidth(width)
+        if height > 0:
+            self.detection_label.setMinimumHeight(height)
+        self.detection_label.updateGeometry()
 
     def _sync_layer_check_states(self) -> None:
         """Enable/disable the layer checkboxes based on the skip-validation state."""
@@ -577,12 +714,17 @@ class BatchProcessingDialog(QDialog):
         """Enable/disable the setup inputs and Start button."""
         for widget in (
             self.data_root_edit,
+            self.experiment_pattern_edit,
             self.output_dir_edit,
             self.investigation_id_edit,
+            self.investigation_title_edit,
+            self.investigation_description_edit,
+            self.partner_edit,
             self.reference_investigation_edit,
             self.skip_conversion_check,
             self.skip_validation_check,
             self.bind_profile_check,
+            self.no_link_output_check,
             self.ols_check,
             self.start_btn,
         ):
@@ -629,12 +771,17 @@ class BatchProcessingDialog(QDialog):
             data_root=data_root,
             output_dir=output_dir,
             investigation_id=investigation_id,
+            investigation_title=self.investigation_title_edit.text().strip(),
+            investigation_description=self.investigation_description_edit.text().strip(),
+            investigation_partner=self.partner_edit.text().strip(),
             templates_root=self._templates_root(),
             reference_investigation=self.reference_investigation_edit.text().strip(),
             attachment_ledger_schema=self._attachment_ledger_schema(),
+            experiment_pattern=self.experiment_pattern_edit.text().strip(),
             skip_conversion=self.skip_conversion_check.isChecked(),
             skip_validation=self.skip_validation_check.isChecked(),
             bind_profile=self.bind_profile_check.isChecked(),
+            no_link_output=self.no_link_output_check.isChecked(),
             validation_layers=",".join(selected),
             enable_ols=self.ols_check.isChecked(),
         )

@@ -180,9 +180,7 @@ class TestStudiesProfileFilter:
         _process_events()
         assert _tree_items(page) == ["inv_current"]
 
-    def test_filter_all_is_default_and_restored_on_refresh(
-        self, main_window, binding_dataset
-    ):
+    def test_filter_all_is_default_and_restored_on_refresh(self, main_window, binding_dataset):
         window = main_window
         window._navigate_to_page("studies")
         page = window.pages["studies"]
@@ -256,9 +254,7 @@ class TestProfileMismatchFlow:
         assert page.delete_btn.isEnabled()
         assert window.auto_save_timer.isActive()
 
-        choice = page.resolve_profile_mismatch(
-            "inv_other", prompt=lambda *a, **k: "read-only"
-        )
+        choice = page.resolve_profile_mismatch("inv_other", prompt=lambda *a, **k: "read-only")
         assert choice == "read-only"
         assert window.read_only is True
         assert not window.auto_save_timer.isActive()
@@ -266,9 +262,7 @@ class TestProfileMismatchFlow:
         assert not find_by_test_id(window, "page.settings.saveButton").isEnabled()
         assert not find_by_test_id(window, "page.materials.addButton").isEnabled()
 
-    def test_read_only_prevents_auto_save_write(
-        self, main_window, binding_dataset, monkeypatch
-    ):
+    def test_read_only_prevents_auto_save_write(self, main_window, binding_dataset, monkeypatch):
         window = main_window
         window._navigate_to_page("studies")
         page = window.pages["studies"]
@@ -298,9 +292,7 @@ class TestProfileMismatchFlow:
         page.resolve_profile_mismatch("inv_other", prompt=lambda *a, **k: "read-only")
         assert not page.delete_btn.isEnabled()
 
-        choice = page.resolve_profile_mismatch(
-            "inv_other", prompt=lambda *a, **k: "continue"
-        )
+        choice = page.resolve_profile_mismatch("inv_other", prompt=lambda *a, **k: "continue")
         assert choice == "continue"
         assert window.read_only is False
         assert window.auto_save_timer.isActive()
@@ -351,7 +343,7 @@ class _StubOntologyManager:
 
 
 def _ontology_graph(namespace: str):
-    from rdflib import Graph, Literal, Namespace, OWL
+    from rdflib import OWL, Graph, Literal, Namespace
     from rdflib.namespace import RDF, RDFS
 
     graph = Graph()
@@ -397,7 +389,9 @@ class TestOntologySourceLabel:
 
         window = main_window
         window.om = _StubOntologyManager(
-            "first", "First", "https://example.org/onto#",
+            "first",
+            "First",
+            "https://example.org/onto#",
             _ontology_graph("https://example.org/onto#"),
         )
         page = window.pages["ontology"]
@@ -465,9 +459,7 @@ class TestBatchDialogBindProfile:
             def isRunning(self):  # noqa: N802 - mirrors QThread API
                 return False
 
-        monkeypatch.setattr(
-            "gui.dialogs.batch_processing.BatchWorker", _FakeWorker
-        )
+        monkeypatch.setattr("gui.dialogs.batch_processing.BatchWorker", _FakeWorker)
         return captured
 
     def _dialog(self, qapp, data_root):

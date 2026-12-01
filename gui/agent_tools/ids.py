@@ -6,7 +6,7 @@ Canonical agent-facing ID: the Qt dynamic property ``testId`` (see
 is NEVER renamed (QSS selectors like ``QPushButton#sidebarButton`` depend on
 it).  Only ``testId`` is required to be unique.
 
-Grammar (plans/agent-gui-observability.md section 2.1, "Naming convention")::
+Grammar (AGENTS.md section 5, "Widget ID convention")::
 
     testId := <scope>.<qualifier>.<name>       (exactly 2 or 3 dot-separated segments)
     scope  := window | sidebar | statusBar | page | dialog | widget

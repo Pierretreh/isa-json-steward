@@ -1,7 +1,7 @@
 """Agent-toolkit smoke tests (P0-4) for the ISA-JSON Data Steward GUI.
 
-Covers the acceptance criteria from plans/agent-gui-observability.md
-section 5 for the dump, screenshot, and CLI halves of the toolkit:
+Covers the acceptance criteria in AGENTS.md sections 6 and 8 for the dump,
+screenshot, and CLI halves of the toolkit:
 
 - ``dump_widget_tree()`` returns valid JSON with the schema id, a text form
   listing every testId, root-relative global geometry (window corner 0,0),

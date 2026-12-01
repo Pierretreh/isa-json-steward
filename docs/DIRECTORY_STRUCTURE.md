@@ -27,8 +27,10 @@ isa-json-steward/
 │
 ├── docs/                               # Documentation
 │   ├── DIRECTORY_STRUCTURE.md          # This file
-│   ├── SETUP_GUIDE.md                  # Setup instructions
-│   └── USER_WORKFLOW_GUIDE.md          # User workflow guide
+│   ├── SETUP_GUIDE.md                  # Setup quick reference
+│   ├── INSTALLATION.md                 # Detailed install, profiles, workflows
+│   ├── USER_WORKFLOW_GUIDE.md          # User workflow guide
+│   └── walkthrough/                    # Guided path (index, data conventions)
 │
 ├── gui/                                # PyQt6 desktop application
 │   ├── main.py                         # Entry point: `python -m gui.main`

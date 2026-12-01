@@ -2,8 +2,8 @@
 
 Compare every page x theme capture against the platform-keyed golden PNGs
 in ``tests/gui/baselines/`` (helpers and the pinned tolerance live in
-``tests/gui/visual.py``; the design is ``plans/gui-usability-improvements.md``
-P2-2).
+``tests/gui/visual.py``; the refresh policy is in
+``tests/gui/baselines/README.md``, P2-2).
 
 Run/refresh (bare after E-1)::
 

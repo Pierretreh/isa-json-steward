@@ -14,19 +14,43 @@ A desktop application and command-line toolkit for creating, validating, and man
 
 ## Requirements
 
-- Python 3.11+
+- Python 3.11+ (3.11 and 3.12 are the verified versions)
+- Git, and a virtual environment
 
 ## Installation
 
 ```bash
-pip install -e ".[dev]"
+# Runtime install (editable, from the repository root)
+pip install -e .
+
+# Optional: developer tooling + the MCP observability server
+pip install -e ".[dev,agent]"
 ```
+
+Optional extras: `ontology` (SHACL/OWL validation), `conversion` (CZI,
+whole-slide, LIF and heavy FCS files). See the
+**[Installation Guide](docs/INSTALLATION.md)** for profiles, platform notes,
+first launch, both data workflows, and troubleshooting.
+
+## Documentation
+
+- [Installation Guide](docs/INSTALLATION.md) — detailed install, profiles,
+  first launch, batch/ELN workflows, troubleshooting
+- [Data Conventions](docs/walkthrough/conventions.md) — prepare experiment
+  folders and ELN records for a clean first conversion
+- [Walkthrough index](docs/walkthrough/README.md) — guided path from install to
+  a first conversion; generic install/conventions live there, while the
+  illustrated real-data walkthrough is published with the external profile
+  (`<profile-root>/docs/walkthrough/README.md`)
+- [User Workflow Guide](docs/USER_WORKFLOW_GUIDE.md) — conceptual workflow
+- [Directory Structure](docs/DIRECTORY_STRUCTURE.md) — repository and output layout
 
 ## Usage
 
 ### GUI Application
 ```bash
-python -m gui.main
+isa-json-steward-gui            # installed console script
+python -m gui.main              # module form
 ```
 
 ### CLI Tools
@@ -64,7 +88,12 @@ export ISA_STEWARD_PROFILE=./path/to/profile/
 isa-json-steward-batch --data-root ./data --output-dir ./output --profile ./path/to/profile/
 ```
 
-Without a profile, the built-in default `config/` directory is used. See the [Profile Documentation](docs/DIRECTORY_STRUCTURE.md) for the profile layout and [User Workflow Guide](docs/USER_WORKFLOW_GUIDE.md) for batch usage.
+Without a profile, the built-in default `config/` directory is used. See the
+[Installation Guide](docs/INSTALLATION.md#3-profiles) for profile selection
+order (it differs slightly between the GUI, the batch CLI, and the ELN
+importer), the [Profile Documentation](docs/DIRECTORY_STRUCTURE.md) for the
+profile layout, and the [User Workflow Guide](docs/USER_WORKFLOW_GUIDE.md) for
+batch usage.
 
 ## Validation
 

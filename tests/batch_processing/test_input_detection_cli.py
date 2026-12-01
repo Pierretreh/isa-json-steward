@@ -76,6 +76,30 @@ def experiment_root(tmp_path):
     return root
 
 
+@pytest.fixture
+def staging_root(tmp_path):
+    """A two-document materialized ELN staging root (folders + sidecars)."""
+    root = tmp_path / "staging"
+    root.mkdir()
+
+    for name, doc_id in (("1001_alpha-run", "1001"), ("1002_beta-run", "1002")):
+        (root / name).mkdir()
+        (root / f"{name}.eln.json").write_text(
+            json.dumps(
+                {
+                    "schema": "example/eln-sidecar/1",
+                    "docId": doc_id,
+                    "conditions": [{"well": "1"}],
+                    "images": [],
+                    "attachment_records": [{"fileName": "data.csv", "present": True}],
+                    "missing_binaries": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+    return root
+
+
 class TestBatchCliDetection:
     def test_detect_only_json(self, eln_archive, capsys):
         exit_code = main(["--data-root", str(eln_archive), "--detect-only", "--json"])
@@ -149,6 +173,54 @@ class TestBatchCliDetection:
         assert "Input detection:" in out
         assert "ResearchSpace ELN archive" in out
         assert "materialize" in out.lower()
+
+    def test_detect_only_reports_eln_staging(self, staging_root, capsys):
+        exit_code = main(["--data-root", str(staging_root), "--detect-only", "--json"])
+
+        payload = json.loads(capsys.readouterr().out)
+        assert exit_code == 0
+        assert payload["kind"] == "eln_staging"
+        assert payload["counts"]["documents"] == 2
+        assert payload["counts"]["condition_lines"] == 2
+
+    def test_detect_only_honours_experiment_pattern_override(self, staging_root, capsys):
+        exit_code = main(
+            [
+                "--data-root",
+                str(staging_root),
+                "--detect-only",
+                "--json",
+                "--experiment-pattern",
+                r"^([A-Za-z]*\d+)",
+            ]
+        )
+
+        payload = json.loads(capsys.readouterr().out)
+        assert exit_code == 0
+        # The broad pattern matches the payload folders, but staging wins.
+        assert payload["kind"] == "eln_staging"
+
+    def test_normal_staging_run_prints_hint(self, staging_root, tmp_path, capsys):
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+
+        exit_code = main(
+            [
+                "--data-root",
+                str(staging_root),
+                "--output-dir",
+                str(output_dir),
+                "--skip-conversion",
+                "--skip-validation",
+                "--experiment-pattern",
+                r"^([A-Za-z]*\d+)",
+            ]
+        )
+
+        out = capsys.readouterr().out
+        assert "Materialized ELN staging" in out
+        assert "HINT:" in out
+        assert exit_code in (0, 1)
 
     def test_json_requires_detect_only(self, experiment_root, tmp_path, capsys):
         exit_code = main(

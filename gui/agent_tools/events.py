@@ -1,8 +1,7 @@
 """
 Structured JSONL GUI-event logging (P1-1).
 
-One JSON object per line, schema ``isa-gui/event/1``
-(plans/agent-gui-observability.md section 2.5)::
+One JSON object per line, schema ``isa-gui/event/1`` (AGENTS.md section 7)::
 
     {"ts": "2026-11-02T20:48:50.769Z", "seq": 1234, "session": "<uuid4>",
      "kind": "gui_event", "event": "click", "test_id": "page.materials.saveButton",

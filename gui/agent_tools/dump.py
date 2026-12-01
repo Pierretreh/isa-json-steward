@@ -4,8 +4,8 @@ Widget-tree dumps for agent inspection (P0-4).
 ``dump_widget_tree()`` renders a widget hierarchy into the JSON schema
 ``isa-gui/widget-tree/1`` (one node per widget, global geometry, dynamic
 properties) and ``widget_tree_to_text()`` renders the same information in an
-LLM-friendly indented text form.  See plans/agent-gui-observability.md
-section 2.4 for the normative node schema.
+LLM-friendly indented text form.  See AGENTS.md section 6 for the normative
+node schema.
 """
 
 from __future__ import annotations

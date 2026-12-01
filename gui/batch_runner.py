@@ -110,8 +110,16 @@ class BatchWorker(QThread):
                 investigation_id=self.cfg.investigation_id,
                 reference_investigation=self.cfg.reference_investigation or None,
                 templates_root=self.cfg.templates_root or None,
+                # Investigation metadata overrides — identical semantics to the
+                # CLI flags.  Empty GUI values become None here so the core
+                # defaults (and therefore CLI↔GUI byte parity) apply.
+                investigation_title=self.cfg.investigation_title or None,
+                investigation_description=self.cfg.investigation_description or None,
+                investigation_partner=self.cfg.investigation_partner or None,
+                experiment_pattern=self.cfg.experiment_pattern or None,
                 attachment_ledger_schema=self.cfg.attachment_ledger_schema or None,
                 bind_profile=self.cfg.bind_profile,
+                link_output=not self.cfg.no_link_output,
             )
             result = processor.process_batch(
                 data_root=self.cfg.data_root,

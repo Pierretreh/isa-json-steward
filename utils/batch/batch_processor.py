@@ -91,6 +91,7 @@ class BatchProcessor:
         experiment_pattern: Optional[str] = None,
         attachment_ledger_schema: Optional[str] = None,
         bind_profile: bool = False,
+        link_output: bool = True,
     ):
         """
         Initialize the batch processor.
@@ -122,6 +123,11 @@ class BatchProcessor:
                 default so re-runs and behaviour-preserving conversions stay
                 byte-identical; enable it explicitly (CLI ``--bind-profile``)
                 for new data that should record its owning profile.
+            link_output: When *False*, skip the GAP-7 registration/junction link
+                of the output directory into ``investigations/``.  Useful for
+                scratch/demo output written with ``--output-dir`` elsewhere
+                (CLI ``--no-link-output``).  The output directory, manifests and
+                processing report are still written.
         """
         self.investigation_id = investigation_id
         self.reference_investigation = reference_investigation
@@ -130,6 +136,7 @@ class BatchProcessor:
         self.investigation_partner = investigation_partner
         self.experiment_pattern = experiment_pattern
         self.bind_profile = bind_profile
+        self.link_output = link_output
         self.logger = logging.getLogger(__name__)
 
         # Initialize components
@@ -364,8 +371,12 @@ class BatchProcessor:
             result.info.append(f"Total size: {manifest['total_size_bytes'] / (1024*1024):.2f} MB")
 
             # GAP-7: auto-link the batch output into the investigations root
-            # (see _register_investigation_link).
-            self._register_investigation_link(inv_path, result)
+            # (see _register_investigation_link).  Opt out with
+            # ``--no-link-output`` / ``BatchProcessor(link_output=False)``.
+            if self.link_output:
+                self._register_investigation_link(inv_path, result)
+            else:
+                result.info.append("Skipped investigation link registration (--no-link-output)")
 
             if self._check_cancel(result, cancel_event):
                 return result
@@ -1015,6 +1026,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--no-link-output",
+        action="store_true",
+        help=(
+            "Do NOT register the output directory in investigations/ (skip the "
+            "junction/symlink). Useful for scratch or demo output written with "
+            "--output-dir elsewhere; the output, manifests and report are still "
+            "written."
+        ),
+    )
+    parser.add_argument(
         "--detect-only",
         action="store_true",
         help=(
@@ -1099,7 +1120,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         except Exception as exc:  # noqa: BLE001 - detection works without a profile
             print(f"Profile warning: {exc}", file=sys.stderr)
             detection_profile = None
-        detection = detect_input(args.data_root, profile=detection_profile)
+        detection = detect_input(
+            args.data_root,
+            profile=detection_profile,
+            experiment_pattern=args.experiment_pattern,
+        )
         if args.json:
             print(json.dumps(detection.to_dict(), indent=2))
         else:
@@ -1143,6 +1168,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"Templates:          {templates_root}")
     print(f"Skip conversion:    {args.skip_conversion}")
     print(f"Skip validation:    {args.skip_validation}")
+    if args.no_link_output:
+        print("Link output:        False (not registered in investigations/)")
     if args.validation_layers:
         print(f"Validation layers:  {args.validation_layers}")
     if args.enable_ols:
@@ -1157,7 +1184,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     print()
 
     # Input detection: one concise line (plus warnings) before the pipeline.
-    detection = detect_input(args.data_root, profile=profile)
+    detection = detect_input(
+        args.data_root,
+        profile=profile,
+        experiment_pattern=experiment_pattern,
+    )
     print("Input detection:    " + _console_safe(detection.message))
     for warning in detection.warnings:
         print("  Warning:          " + _console_safe(warning))
@@ -1165,6 +1196,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(
             "  WARNING:          ResearchSpace ELN archive detected - materialize it "
             "with `python -m utils.batch.eln_archive` before batch conversion."
+        )
+    if detection.kind == "eln_staging":
+        print(
+            "  HINT:             Materialized ELN staging detected - run with "
+            "`--experiment-pattern` matching these folders (or leave the "
+            "profile/default pattern)."
         )
     print()
 
@@ -1214,6 +1251,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "eln_attachment_ledger", "isa-steward/eln-attachment-ledger/1"
         ),
         bind_profile=args.bind_profile,
+        link_output=not args.no_link_output,
     )
 
     # Parse and validate the optional layer selection (argparse error on unknown names).

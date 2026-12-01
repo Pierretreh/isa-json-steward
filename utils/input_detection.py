@@ -35,6 +35,7 @@ from typing import Any, Dict, List, Optional, Tuple
 INPUT_KINDS: Tuple[str, ...] = (
     "researchspace_eln",
     "experiment_folders",
+    "eln_staging",
     "investigation",
     "profile",
     "mixed",
@@ -57,6 +58,22 @@ DEFAULT_EXPERIMENT_GROUP = 1
 
 #: Extensions the ELN parse treats as inline images (mirrors ``eln_parser``).
 IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "tif", "tiff", "bmp", "gif"}
+
+#: Sibling sidecar suffix written by :mod:`utils.batch.eln_archive`
+#: (``<staging>/<folder>.eln.json``).  A top-level directory carrying one is
+#: materialized ELN staging, not an ordinary experiment-folder tree.
+STAGING_SIDECAR_SUFFIX = ".eln.json"
+
+#: Keys that identify a materialized-ELN sidecar payload.  The sidecar schema
+#: id is matched as well (it contains ``eln``); unrelated JSON documents never
+#: carry these keys, so an ordinary folder is not misclassified as staging.
+STAGING_SIDECAR_KEYS: Tuple[str, ...] = (
+    "docId",
+    "conditions",
+    "attachment_records",
+    "plain_text",
+    "missing_binaries",
+)
 
 
 @dataclass
@@ -225,6 +242,27 @@ def _json_study_count(path: Path) -> Optional[int]:
     return None
 
 
+def _compile_experiment_pattern(
+    override: Optional[str],
+) -> Tuple[Optional[re.Pattern], Optional[str]]:
+    """Compile a caller-supplied experiment pattern.
+
+    Returns ``(pattern, warning)``.  A blank override yields ``(None, None)``
+    and an invalid regex yields ``(None, warning)``, so the caller can fall
+    back to the profile/default pattern without failing detection.
+    """
+    text = (override or "").strip()
+    if not text:
+        return None, None
+    try:
+        return re.compile(text, re.IGNORECASE), None
+    except re.error as exc:
+        return None, (
+            f"Experiment pattern {text!r} is not a valid regular expression "
+            f"({exc}); the profile/default pattern was used instead."
+        )
+
+
 def _experiment_pattern(profile: Any) -> Tuple[re.Pattern, int]:
     """Resolve the experiment-folder pattern from *profile* (neutral default)."""
     default = re.compile(DEFAULT_EXPERIMENT_PATTERN, re.IGNORECASE)
@@ -300,6 +338,167 @@ def _eln_doc_summary(doc_folder: Path) -> Optional[Dict[str, Any]]:
             "empty": is_empty,
         }
     return None
+
+
+def _as_list(value: Any) -> List[Any]:
+    """Return *value* as a list (``[]`` for anything that is not a list)."""
+    return list(value) if isinstance(value, list) else []
+
+
+def _read_staging_sidecar(path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Read one ``<folder>.eln.json`` sidecar (bounded, failure-tolerant)."""
+    try:
+        if path.stat().st_size > MAX_JSON_BYTES:
+            return None, f"Sidecar too large to inspect: {path.name}"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError) as exc:
+        return None, f"Sidecar could not be read: {path.name} ({exc})"
+    if not isinstance(payload, dict):
+        return None, f"Sidecar is not a JSON object: {path.name}"
+    return payload, None
+
+
+def _looks_like_staging_sidecar(payload: Dict[str, Any]) -> bool:
+    """Whether *payload* carries the materialized-ELN sidecar signature."""
+    schema = str(payload.get("schema") or "").lower()
+    if "eln" in schema:
+        return True
+    return any(key in payload for key in STAGING_SIDECAR_KEYS)
+
+
+def _detect_eln_staging(
+    root: Path,
+    entries: List[os.DirEntry],
+    pattern: Optional[re.Pattern] = None,
+    pattern_source: str = "",
+) -> Optional[InputDetection]:
+    """Return an ``eln_staging`` detection for a materialized ELN staging root.
+
+    A staging tree written by :mod:`utils.batch.eln_archive` holds one payload
+    folder per ELN record plus a *sibling* sidecar ``<folder>.eln.json``.  Only
+    top-level directories carrying such a sidecar are counted, and the sidecar
+    payload must look like a staging record, so an ordinary folder tree is
+    never classified as staging.
+
+    Args:
+        root: Candidate staging root.
+        entries: Bounded top-level entries of *root*.
+        pattern: Optional experiment-folder pattern (profile/CLI override).
+        pattern_source: Human label for the pattern ("profile"/"override").
+    """
+    candidates: List[Tuple[Path, Path]] = []
+    for entry in entries:
+        if not _entry_is_dir(entry):
+            continue
+        sidecar = root / f"{entry.name}{STAGING_SIDECAR_SUFFIX}"
+        if _safe_is_file(sidecar):
+            candidates.append((Path(entry.path), sidecar))
+    if not candidates:
+        return None
+
+    documents: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    for folder, sidecar in candidates:
+        if len(documents) >= MAX_DIRS:
+            break
+        payload, warning = _read_staging_sidecar(sidecar)
+        if payload is None:
+            # An unreadable sidecar is still a strong staging signature (the
+            # importer always writes one next to the payload folder).
+            if warning:
+                warnings.append(warning)
+            documents.append(
+                {
+                    "folder": folder.name,
+                    "doc_id": folder.name,
+                    "conditions": 0,
+                    "attachments": 0,
+                    "attachments_present": 0,
+                    "attachments_missing": 0,
+                    "inline_images": 0,
+                    "inline_images_present": 0,
+                }
+            )
+            continue
+        if not _looks_like_staging_sidecar(payload):
+            continue
+        attachments = _as_list(payload.get("attachment_records"))
+        images = _as_list(payload.get("images"))
+        missing = _as_list(payload.get("missing_binaries"))
+        documents.append(
+            {
+                "folder": folder.name,
+                "doc_id": str(payload.get("docId") or folder.name),
+                "conditions": len(_as_list(payload.get("conditions"))),
+                "attachments": len(attachments),
+                "attachments_present": sum(
+                    1
+                    for record in attachments
+                    if isinstance(record, dict) and record.get("present")
+                ),
+                "attachments_missing": len(missing),
+                "inline_images": len(images),
+                "inline_images_present": sum(
+                    1 for record in images if isinstance(record, dict) and record.get("present")
+                ),
+            }
+        )
+
+    if not documents:
+        return None
+
+    condition_lines = sum(doc["conditions"] for doc in documents)
+    attachments_total = sum(doc["attachments"] for doc in documents)
+    attachments_missing = sum(doc["attachments_missing"] for doc in documents)
+    inline_images = sum(doc["inline_images"] for doc in documents)
+
+    details: List[str] = []
+    for doc in documents[:MAX_DETAIL_LINES]:
+        details.append(
+            f"{doc['folder']}: {_plural(doc['conditions'], 'condition line')}, "
+            f"{_plural(doc['attachments'], 'attachment')} "
+            f"({doc['attachments_missing']} missing), "
+            f"{_plural(doc['inline_images'], 'inline image')}"
+        )
+    if pattern is not None and pattern.pattern != DEFAULT_EXPERIMENT_PATTERN:
+        source = pattern_source or "active"
+        details.append(f"Experiment pattern ({source}): {pattern.pattern}")
+
+    summary = (
+        f"{_plural(len(documents), 'document')}, "
+        f"{_plural(condition_lines, 'condition line')}, "
+        f"{_plural(attachments_total, 'attachment')} ({attachments_missing} missing)"
+    )
+
+    if attachments_missing:
+        warnings.append(
+            f"{_plural(attachments_missing, 'attachment binary', 'attachment binaries')} "
+            "referenced by the sidecars are not present in staging."
+        )
+
+    return InputDetection(
+        path=root,
+        kind="eln_staging",
+        label="Materialized ELN staging",
+        summary=summary,
+        details=details,
+        counts={
+            "documents": len(documents),
+            "folders": sorted(doc["folder"] for doc in documents),
+            "condition_lines": condition_lines,
+            "attachments": attachments_total,
+            "attachments_present": sum(doc["attachments_present"] for doc in documents),
+            "attachments_missing": attachments_missing,
+            "inline_images": inline_images,
+            "inline_images_present": sum(doc["inline_images_present"] for doc in documents),
+            "doc_ids": sorted((doc["doc_id"] for doc in documents), key=_natural_key),
+        },
+        warnings=warnings,
+        recommended_action=(
+            "Run the batch conversion with the experiment folder pattern that "
+            "matches these folders (or leave the profile default)."
+        ),
+    )
 
 
 def _detect_researchspace_eln(root: Path, entries: List[os.DirEntry]) -> Optional[InputDetection]:
@@ -495,9 +694,21 @@ def _detect_experiment_folders(
     root: Path,
     entries: List[os.DirEntry],
     profile: Any,
+    override_pattern: Optional[re.Pattern] = None,
 ) -> Dict[str, Any]:
-    """Compute experiment-folder counts for *root* (never raises)."""
+    """Compute experiment-folder counts for *root* (never raises).
+
+    Args:
+        root: Candidate data root.
+        entries: Bounded top-level entries of *root*.
+        profile: Optional active profile (supplies the default pattern).
+        override_pattern: Optional caller-supplied pattern that wins over the
+            profile/default one.
+    """
     pattern, group = _experiment_pattern(profile)
+    if override_pattern is not None:
+        pattern = override_pattern
+        group = DEFAULT_EXPERIMENT_GROUP if pattern.groups else 0
     folder_paths: List[Path] = []
     captured: List[str] = []
     for entry in entries:
@@ -581,13 +792,21 @@ def _detect_experiments(root: Path, info: Dict[str, Any]) -> InputDetection:
 # ---------------------------------------------------------------------------
 
 
-def detect_input(path: "str | Path", profile: Any = None) -> InputDetection:
+def detect_input(
+    path: "str | Path",
+    profile: Any = None,
+    experiment_pattern: Optional[str] = None,
+) -> InputDetection:
     """Inspect *path* read-only and describe what kind of input it is.
 
     Args:
         path: Candidate data root.
         profile: Optional active profile loader; supplies the experiment-folder
             pattern when available.  Detection works without it.
+        experiment_pattern: Optional experiment-folder-name regex override
+            (the GUI field / CLI ``--experiment-pattern``).  A blank value
+            keeps the profile/default pattern; an invalid regex is ignored
+            with a warning.
 
     Returns:
         An :class:`InputDetection`.  Never raises: unreadable or missing
@@ -652,16 +871,44 @@ def detect_input(path: "str | Path", profile: Any = None) -> InputDetection:
     else:
         top_warning = ""
 
+    override_pattern, pattern_warning = _compile_experiment_pattern(experiment_pattern)
+    experiment_info = _detect_experiment_folders(
+        root, entries, profile, override_pattern=override_pattern
+    )
+    resolved_pattern, _group = _experiment_pattern(profile)
+    if override_pattern is not None:
+        resolved_pattern = override_pattern
+    pattern_source = (
+        "override" if override_pattern is not None else ("profile" if profile is not None else "")
+    )
+
     eln = _detect_researchspace_eln(root, entries)
+    staging = _detect_eln_staging(
+        root,
+        entries,
+        pattern=resolved_pattern,
+        pattern_source=pattern_source,
+    )
     investigation = _detect_investigation(root, entries)
     profile_detection = _detect_profile(root)
-    experiment_info = _detect_experiment_folders(root, entries, profile)
 
     signals = [
-        detection for detection in (eln, investigation, profile_detection) if detection is not None
+        detection
+        for detection in (eln, staging, investigation, profile_detection)
+        if detection is not None
     ]
     if experiment_info["folders"]:
-        signals.append(_detect_experiments(root, experiment_info))
+        experiment_detection: Optional[InputDetection] = _detect_experiments(root, experiment_info)
+        # Materialized-ELN payload folders often match a broad experiment
+        # pattern too; when the matched folders are exactly the staging
+        # documents, report ``eln_staging`` instead of an ambiguous ``mixed``.
+        if staging is not None:
+            staging_folders = set(staging.counts.get("folders", []))
+            matched = {path.name for path in experiment_info["folders"]}
+            if matched and matched <= staging_folders:
+                experiment_detection = None
+        if experiment_detection is not None:
+            signals.append(experiment_detection)
 
     if not signals:
         unknown = InputDetection(
@@ -678,6 +925,8 @@ def detect_input(path: "str | Path", profile: Any = None) -> InputDetection:
         )
         if top_warning:
             unknown.warnings.append(top_warning)
+        if pattern_warning:
+            unknown.warnings.append(pattern_warning)
         return unknown
 
     if len(signals) > 1:
@@ -689,6 +938,8 @@ def detect_input(path: "str | Path", profile: Any = None) -> InputDetection:
         warnings = ["Multiple input families were detected; the root is ambiguous."]
         if top_warning:
             warnings.append(top_warning)
+        if pattern_warning:
+            warnings.append(pattern_warning)
         return InputDetection(
             path=root,
             kind="mixed",
@@ -706,6 +957,8 @@ def detect_input(path: "str | Path", profile: Any = None) -> InputDetection:
     detection = signals[0]
     if top_warning:
         detection.warnings.append(top_warning)
+    if pattern_warning:
+        detection.warnings.append(pattern_warning)
     return detection
 
 

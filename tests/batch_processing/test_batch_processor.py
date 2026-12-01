@@ -901,3 +901,151 @@ class TestConsoleSafety:
         assert exit_code == 0
         assert "[OK]" in written
         assert "✓" not in written
+
+
+@pytest.mark.unit
+@pytest.mark.batch_component
+class TestNoLinkOutput:
+    """GAP-7 opt-out: ``--no-link-output`` / ``BatchProcessor(link_output=False)``.
+
+    The output directory, manifests and processing report are always written;
+    only the registration/junction link into ``investigations/`` is skipped.
+    """
+
+    @staticmethod
+    def _make_dataset(temp_dir):
+        """Create one tiny experiment folder matching ``^E(\\d+)``."""
+        exp_dir = temp_dir / "E1_alpha"
+        exp_dir.mkdir()
+        (exp_dir / "data.csv").write_text("col1,col2\nval1,val2\n")
+
+    @staticmethod
+    def _record_links(monkeypatch, inv_root):
+        """Patch ``utils.directory_manager.DirectoryManager`` with a recording stub."""
+        import utils.directory_manager as dm_module
+
+        calls = []
+
+        class StubDirectoryManager:
+            def get_investigations_root(self):
+                return inv_root
+
+            def register_investigation_link(self, investigation_id, target_path):
+                calls.append((investigation_id, target_path))
+                return inv_root / investigation_id
+
+        monkeypatch.setattr(dm_module, "DirectoryManager", StubDirectoryManager)
+        return calls
+
+    def test_default_is_link_output(self):
+        assert BatchProcessor().link_output is True
+
+    def test_cli_flag_is_opt_out(self):
+        from utils.batch.batch_processor import build_arg_parser
+
+        parser = build_arg_parser()
+        base = ["--data-root", ".", "--output-dir", "out"]
+        assert parser.parse_args(base).no_link_output is False
+        assert parser.parse_args(base + ["--no-link-output"]).no_link_output is True
+
+    def test_process_batch_link_output_false_skips_registration(self, temp_dir, monkeypatch):
+        """The API opt-out registers no link and records the skip in result.info."""
+        self._make_dataset(temp_dir)
+        output_dir = temp_dir / "output"
+        output_dir.mkdir()
+        inv_root = temp_dir / "investigations"
+        inv_root.mkdir()
+        calls = self._record_links(monkeypatch, inv_root)
+
+        processor = BatchProcessor(investigation_id="test_inv", link_output=False)
+        result = processor.process_batch(
+            data_root=str(temp_dir),
+            output_dir=str(output_dir),
+            skip_conversion=True,
+            skip_validation=True,
+        )
+
+        assert result.errors == []
+        assert calls == []
+        assert any("Skipped investigation link registration" in line for line in result.info)
+        assert (output_dir / "processing_report.json").is_file()
+
+    def test_cli_run_skips_link_when_disabled(self, temp_dir, monkeypatch, capsys):
+        """``--no-link-output`` writes the output but registers no link."""
+        self._make_dataset(temp_dir)
+        output_dir = temp_dir / "output"
+        output_dir.mkdir()
+        inv_root = temp_dir / "investigations"
+        inv_root.mkdir()
+        calls = self._record_links(monkeypatch, inv_root)
+
+        exit_code = main(
+            [
+                "--data-root",
+                str(temp_dir),
+                "--output-dir",
+                str(output_dir),
+                "--skip-conversion",
+                "--skip-validation",
+                "--no-link-output",
+            ]
+        )
+
+        captured = capsys.readouterr()
+        assert exit_code == 0
+        assert calls == []
+        assert "Link output:        False" in captured.out
+        assert (output_dir / "processing_report.json").is_file()
+        assert any(path.is_dir() for path in output_dir.iterdir())
+
+    def test_cli_run_still_registers_link_by_default(self, temp_dir, monkeypatch):
+        """Without the flag the historical GAP-7 link is still registered."""
+        self._make_dataset(temp_dir)
+        output_dir = temp_dir / "output"
+        output_dir.mkdir()
+        inv_root = temp_dir / "investigations"
+        inv_root.mkdir()
+        calls = self._record_links(monkeypatch, inv_root)
+
+        exit_code = main(
+            [
+                "--data-root",
+                str(temp_dir),
+                "--output-dir",
+                str(output_dir),
+                "--skip-conversion",
+                "--skip-validation",
+            ]
+        )
+
+        assert exit_code == 0
+        assert len(calls) == 1
+
+    def test_cli_experiment_pattern_reaches_the_pipeline(self, temp_dir, monkeypatch, capsys):
+        """``--experiment-pattern`` selects folders outside the neutral default."""
+        exp_dir = temp_dir / "EXP1_alpha"
+        exp_dir.mkdir()
+        (exp_dir / "data.csv").write_text("col1,col2\nval1,val2\n")
+        output_dir = temp_dir / "output"
+        output_dir.mkdir()
+        inv_root = temp_dir / "investigations"
+        inv_root.mkdir()
+        self._record_links(monkeypatch, inv_root)
+
+        exit_code = main(
+            [
+                "--data-root",
+                str(temp_dir),
+                "--output-dir",
+                str(output_dir),
+                "--skip-conversion",
+                "--skip-validation",
+                "--no-link-output",
+                "--experiment-pattern",
+                r"^EXP(\d+)",
+            ]
+        )
+
+        captured = capsys.readouterr()
+        assert exit_code == 0
+        assert "Experiment pattern: ^EXP(\\d+)" in captured.out

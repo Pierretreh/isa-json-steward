@@ -1,8 +1,8 @@
 """
 Stdio MCP server for the ISA-JSON Data Steward GUI (P2-1).
 
-plans/agent-gui-observability.md section 2.7: a ``mcp`` SDK (FastMCP) stdio
-server exposing seven tools against ONE long-lived
+AGENTS.md section 8: a ``mcp`` SDK (FastMCP) stdio server exposing seven
+tools against ONE long-lived
 :class:`~gui.agent_tools.runtime.HeadlessGui` instance, created lazily on the
 first tool call and pumped with ``processEvents`` between calls.  All tools
 return small JSON strings (or the LLM text form for dumps); images are

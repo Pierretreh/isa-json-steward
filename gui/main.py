@@ -86,7 +86,7 @@ def main():
 
     # P1-1 diagnostics: structured GUI-event log + crash bundles.  Cheap
     # installs (wrapped excepthooks + one application event filter) that never
-    # block startup (plans/agent-gui-observability.md sections 2.5 and 3.2).
+    # block startup (AGENTS.md sections 7 and 9).
     from .agent_tools.crash import install_crash_hooks
     from .agent_tools.events import install_event_filter
 

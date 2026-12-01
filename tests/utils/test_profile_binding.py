@@ -114,8 +114,7 @@ class TestDescribeBinding:
 
     def test_bound_matching_identity(self):
         assert (
-            describe_binding(ProfileBinding(id="alpha", name="Alpha"), IDENTITY)
-            == "Bound to Alpha"
+            describe_binding(ProfileBinding(id="alpha", name="Alpha"), IDENTITY) == "Bound to Alpha"
         )
 
     def test_bound_mismatched_identity(self):

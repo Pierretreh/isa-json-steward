@@ -1,10 +1,9 @@
 """MCP server smoke tests (P2-1) for the ISA-JSON Data Steward GUI.
 
-Covers the acceptance criteria from plans/agent-gui-observability.md
-section 5 ("P2-1 MCP") using in-process tool calls (the plan-prescribed
-route):
+Covers the acceptance criteria in AGENTS.md section 8 ("P2-1 MCP") using
+in-process tool calls (the plan-prescribed route):
 
-- the server exposes exactly the 7 tools of section 2.7;
+- the server exposes exactly the 7 tools of AGENTS.md section 8.1;
 - ``navigate`` -> ``dump_widget_tree`` mentions the target page;
 - ``click_widget`` on a real button changes state observable via
   ``get_state``; ``set_text``/``get_state`` round-trips;

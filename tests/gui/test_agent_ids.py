@@ -1,7 +1,7 @@
 """Widget-ID enforcement tests (P0-3) and a11y rollout tests (P2-3).
 
-Implements the enforcement test from plans/agent-gui-observability.md
-section 2.1: build ``MainWindow``, walk the tree, and assert that
+Implements the enforcement test from AGENTS.md section 5 (widget ID
+convention): build ``MainWindow``, walk the tree, and assert that
 
 1. every visible ``QAbstractButton``, ``QLineEdit``, ``QComboBox`` and
    ``QAbstractItemView`` carries a non-empty ``testId``,
@@ -10,9 +10,9 @@ section 2.1: build ``MainWindow``, walk the tree, and assert that
 4. ``find_by_test_id()`` round-trips for every ID in the dump.
 
 Also covers the P0-2 ``contentArea``/``contentPage`` objectName fix, and the
-P2-3 accessibility rollout (plans/gui-usability-improvements.md, Batch C2):
+P2-3 accessibility rollout (Batch C2):
 human ``accessibleName`` coverage (never the raw ``testId``) on ``MainWindow``
-plus the key dialogs, the plan's "top-20 primary actions" criterion, and
+plus the key dialogs, the "top-20 primary actions" criterion, and
 ``accessibleDescription`` coverage on the multi-field forms.
 
 The walk skips Qt-internal composite children (combo-box popups, spin-box
@@ -354,7 +354,7 @@ class TestSetTestId:
 
 
 # ---------------------------------------------------------------------------
-# P2-3 accessibility rollout (plans/gui-usability-improvements.md, Batch C2)
+# P2-3 accessibility rollout (Batch C2)
 # ---------------------------------------------------------------------------
 
 

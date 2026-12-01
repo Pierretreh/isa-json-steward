@@ -33,8 +33,10 @@ def _field(identity: Any, name: str) -> str:
 
 def _fallback_files(identity: Any) -> str:
     """Return the identity's fallback files as a comma-separated string."""
-    files = identity.get("fallback_files", ()) if isinstance(identity, dict) else getattr(
-        identity, "fallback_files", ()
+    files = (
+        identity.get("fallback_files", ())
+        if isinstance(identity, dict)
+        else getattr(identity, "fallback_files", ())
     )
     try:
         return ", ".join(str(item) for item in files)

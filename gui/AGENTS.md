@@ -1,8 +1,8 @@
 # AGENTS.md — gui/
 
 GUI-module guidance for AI coding agents. Project-wide context:
-[`../AGENTS.md`](../AGENTS.md). Design spec:
-[`../plans/agent-gui-observability.md`](../plans/agent-gui-observability.md).
+[`../AGENTS.md`](../AGENTS.md); the observability toolkit and the MCP tool
+surface are documented there in sections 6-8.
 
 ## 1. Module map
 

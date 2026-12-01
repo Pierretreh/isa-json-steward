@@ -13,7 +13,7 @@ Acceptance coverage from ``plans/gui-usability-fixes.md`` (section 3):
 - **U-09**: the sidebar title chip paints its own background (no
   white-on-white) and keeps >= 4.5:1 contrast in both themes.
 
-Acceptance coverage from ``plans/gui-usability-improvements.md`` (Batch A1):
+Acceptance coverage for the A1 usability/contrast work (Batch A1):
 
 - **N1**: ``QDateEdit``/``QTimeEdit``/``QDateTimeEdit`` rules exist in both
   theme files and the fields render themed (no light default-palette

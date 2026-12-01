@@ -29,13 +29,13 @@ Golden screenshots for [`tests/gui/test_visual_regression.py`](../test_visual_re
   defers. The refresh attaches `fingerprint_<os>.json` and activates the
   strict recorded-mismatch behavior above. `ISA_STEWARD_VISUAL_STRICT=1`
   forces the comparison anyway (deliberate cross-env check). Missing
-  baseline PNGs keep the plan's policy: skip locally, fail in CI on a
+  baseline PNGs keep the documented policy: skip locally, fail in CI on a
   platform that owns a committed set.
 
 ## Canonical refresh (CI-runner baselines) — the sanctioned path
 
 Baselines are canonical when captured **on the CI runners**; runner font
-rasterization differs from dev boxes (the plan's documented risk), so
+rasterization differs from dev boxes (a documented risk), so
 regenerating on a runner is the legitimate answer to runner-side diffs:
 
 1. GitHub → **Actions** → **Test Suite** → **Run workflow** (`workflow_dispatch`).

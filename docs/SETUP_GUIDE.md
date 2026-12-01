@@ -1,10 +1,17 @@
 # Setup Guide
 
 > **Last updated**: 2026-09-17
+>
+> **Quick reference.** For a detailed, platform-aware install — profiles and
+> their selection order, first launch, both data workflows, storage,
+> configuration, and troubleshooting — use the
+> **[Installation Guide](INSTALLATION.md)** instead. Where the two disagree,
+> the installation guide wins. To prepare source data for a first conversion,
+> see [Data Conventions](walkthrough/conventions.md).
 
 ## Prerequisites
 
-- Python 3.11 or higher
+- Python 3.11 or higher (3.11 and 3.12 are the verified versions)
 - Git
 
 ## Installation
@@ -155,18 +162,28 @@ extracted conditions that the generator merges into studies.
 
 ## Directory Initialization
 
-The directory structure is managed by [`utils/directory_manager.py`](../utils/directory_manager.py). On first GUI launch, it creates:
+The directory structure is managed by [`utils/directory_manager.py`](../utils/directory_manager.py).
+Launching the GUI does **not** scaffold every directory up front:
 
-- `investigations/` — Root for all investigations
-- `templates/` — ISA-JSON templates (already present in repo)
-- `ontologies/` — Ontology files (already present in repo)
-- `exports/` — Exported data
-- `config/` — Configuration files (already present in repo)
-- `docs/` — Documentation (already present in repo)
+- `investigations/` — created when the first investigation is written (GUI
+  creation or batch output); gitignored.
+- `config/` — the neutral core configuration shipped with the package.
+- `docs/` — documentation, present in the checkout.
+- `templates/` and `ontologies/` — supplied by the active **profile**, not by
+  the core checkout. An empty Templates or Ontology page usually means no
+  complete profile is active.
+- `exports/` and `archive/` — optional roots from the directory configuration;
+  created on demand.
+
+See [Where data lives](INSTALLATION.md#6-where-data-lives) for the full
+generated/ignored inventory and backup guidance.
 
 ## Ontology Pipeline
 
-To regenerate the ontology from templates:
+The domain ontology is profile-supplied, and the scripts below belong to the
+profile/ontology tooling rather than to the neutral core checkout. To
+regenerate a domain ontology from templates (in the environment that ships
+those scripts):
 
 ```bash
 # 1. Download/update external ontologies
@@ -247,8 +264,9 @@ pytest tests/e2e/                  # End-to-end tests (requires representative d
 - Ensure you installed with `pip install -e .` from the project root
 
 **Issue: GUI doesn't launch**
-- Check Python version: `python --version` (must be 3.9+)
+- Check Python version: `python --version` (must be 3.11+)
 - Check PyQt6 is installed: `pip show PyQt6`
+- More failure modes: [Troubleshooting](INSTALLATION.md#8-troubleshooting)
 
 **Issue: Tests skip with "Representative data not available"**
 - The E2E tests require the representative dataset in `tests/batch_processing/fixtures/` (or set the `ISA_STEWARD_DATA` environment variable to a local data directory)
@@ -257,5 +275,8 @@ pytest tests/e2e/                  # End-to-end tests (requires representative d
 ## References
 
 - [README](../README.md) — Project overview
+- [Installation Guide](INSTALLATION.md) — Detailed install, profiles, workflows
+- [Data Conventions](walkthrough/conventions.md) — Prepare data for a first conversion
+- [Walkthrough index](walkthrough/README.md) — Guided path (illustrated walkthrough coming next)
 - [Directory Structure](DIRECTORY_STRUCTURE.md) — Full directory layout
 - [User Workflow Guide](USER_WORKFLOW_GUIDE.md) — Scientist workflow guide

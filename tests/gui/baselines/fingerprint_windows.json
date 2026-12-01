@@ -1,0 +1,12 @@
+{
+  "font_env": {
+    "QT_QPA_FONTDIR": "C:\\Windows\\Fonts",
+    "QT_QPA_PLATFORM": "offscreen"
+  },
+  "fonts_sha256": "b618e2705a7f719533767a965f58b41d14c440887ec236b0074a4fb5a005d747",
+  "os": "Windows-11-10.0.26100-SP0",
+  "platform": "windows",
+  "pyqt6": "6.11.0",
+  "qt": "6.11.0",
+  "schema": "isa-gui/baseline-fingerprint/1"
+}

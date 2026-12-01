@@ -1,7 +1,7 @@
 """
 Crash bundles and exception hooks (P1-1).
 
-plans/agent-gui-observability.md section 2.5.  A crash bundle is written to
+AGENTS.md section 7.  A crash bundle is written to
 ``crash_reports/<YYYYmmdd-HHMMSS-fff>/`` containing:
 
 ===============  ============================================================

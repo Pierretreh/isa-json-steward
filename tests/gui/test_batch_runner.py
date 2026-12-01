@@ -56,8 +56,17 @@ class TestBatchConfig:
         assert cfg.investigation_id == "inv_default"
         assert cfg.templates_root == ""
         assert cfg.reference_investigation == ""
+        # Optional investigation metadata overrides default to empty so the
+        # core BatchProcessor defaults (and CLI parity) apply.
+        assert cfg.investigation_title == ""
+        assert cfg.investigation_description == ""
+        assert cfg.investigation_partner == ""
         assert cfg.skip_conversion is True
         assert cfg.skip_validation is True
+        # New: experiment-pattern override (blank = profile/default) and the
+        # investigations-link opt-out (off by default — existing behavior).
+        assert cfg.experiment_pattern == ""
+        assert cfg.no_link_output is False
 
     def test_batch_config_is_plain_fields(self):
         """The config snapshot uses only str/bool fields (thread-safe)."""
@@ -276,11 +285,19 @@ class TestBatchProcessingDialog:
         try:
             dialog.data_root_edit.setText(str(data_root))
             dialog.output_dir_edit.setText(str(output_dir))
+            dialog.investigation_title_edit.setText("Dialog title")
+            dialog.investigation_description_edit.setText("Dialog description")
+            dialog.partner_edit.setText("Dialog partner")
             dialog.skip_conversion_check.setChecked(True)
             dialog.skip_validation_check.setChecked(True)
 
             dialog._on_start()
             assert dialog.worker is not None
+            # The dialog fields must reach the worker's config snapshot
+            # (CLI parity: --investigation-title/-description/--partner).
+            assert dialog.worker.cfg.investigation_title == "Dialog title"
+            assert dialog.worker.cfg.investigation_description == "Dialog description"
+            assert dialog.worker.cfg.investigation_partner == "Dialog partner"
             # Wait until the (queued) succeeded/failed slot has been delivered
             # and the dialog re-enabled its inputs.
             qtbot.waitUntil(lambda: dialog.start_btn.isEnabled(), timeout=60_000)
