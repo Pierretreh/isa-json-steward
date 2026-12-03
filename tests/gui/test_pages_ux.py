@@ -662,8 +662,10 @@ class TestSettingsFormPolish:
         window, _config_path = make_settings_window()
         window._navigate_to_page("settings")
         _process_events()
-        # First field of each of the eight sections shares one column x.
+        # First field of each configuration section shares one column x
+        # (the read-only Active Profile section has no form field).
         probe_ids = [
+            "page.settings.studiesRootPicker",
             "page.settings.themeCombo",
             "page.settings.windowWidthSpin",
             "page.settings.autoSaveIntervalSpin",
@@ -686,9 +688,10 @@ class TestSettingsFormPolish:
 
         window, _config_path = make_settings_window()
         page = window.pages["settings"]
-        # Nine sections: the eight configuration sections plus the read-only
-        # "Active Profile" section.
-        assert len(page._form_layouts) == 9
+        # Ten sections: the nine configuration sections (Data Sources added
+        # with the selectable studies location) plus the read-only "Active
+        # Profile" section.
+        assert len(page._form_layouts) == 10
         for form in page._form_layouts:
             assert form.labelAlignment() == Qt.AlignmentFlag.AlignLeft
             assert form.formAlignment() == Qt.AlignmentFlag.AlignLeft

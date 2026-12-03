@@ -13,7 +13,13 @@ from PyQt6.QtWidgets import QFileDialog, QHBoxLayout, QLineEdit, QPushButton, QW
 class PathPicker(QWidget):
     """A line edit with a browse button for selecting directories."""
 
+    #: Emitted on every keystroke (validation-only; cheap consumers).
     pathChanged = pyqtSignal(str)
+    #: Emitted when the user commits a choice -- Enter in the line edit or a
+    #: directory picked in the browse dialog.  Consumers that act on the
+    #: selection (probe the folder, persist it) should listen to this instead
+    #: of ``pathChanged`` so partial typing never triggers a side effect.
+    pathCommitted = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -27,6 +33,7 @@ class PathPicker(QWidget):
         self._line_edit.setAccessibleName("Directory path")
         self._line_edit.setAccessibleDescription("Path to the selected directory")
         self._line_edit.textChanged.connect(self._on_text_changed)
+        self._line_edit.editingFinished.connect(self._on_editing_finished)
 
         self._browse_button = QPushButton("Browse...")
         self._browse_button.setFixedWidth(80)
@@ -53,6 +60,7 @@ class PathPicker(QWidget):
         path = QFileDialog.getExistingDirectory(self, "Select Directory", current_path)
         if path:
             self._line_edit.setText(path)
+            self.pathCommitted.emit(path)
 
     def _validate_path(self, path: str):
         """Validate the path."""
@@ -90,9 +98,17 @@ class PathPicker(QWidget):
         """Get the current path."""
         return str(self._line_edit.text())
 
+    def _on_editing_finished(self):
+        """Commit the typed path when the line edit loses focus / gets Enter."""
+        self.pathCommitted.emit(self.path())
+
     def set_path(self, path: str):
-        """Set the current path."""
+        """Set the current path (does not emit ``pathCommitted``)."""
         self._line_edit.setText(path)
+
+    def commit_path(self):
+        """Commit the current text (programmatic equivalent of Enter)."""
+        self.pathCommitted.emit(self.path())
 
     def set_must_exist(self, must_exist: bool):
         """Set whether the path must exist."""

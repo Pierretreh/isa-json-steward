@@ -11,6 +11,7 @@ from pathlib import Path
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QComboBox,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -76,6 +77,11 @@ class StudiesPage(ScrollablePage):
         """Set up the studies UI."""
         # Header
         self.add_widget(SectionHeader("Investigations and Studies"))
+
+        # Data source row: active location + quick folder switch.  The
+        # location itself is persisted/applied by MainWindow.set_studies_root
+        # (QSettings ``data/studies_root``), never by config/settings.json.
+        self._setup_location_row()
 
         # Profile filter (bound to the active profile / unbound legacy data)
         filter_layout = QHBoxLayout()
@@ -270,6 +276,117 @@ class StudiesPage(ScrollablePage):
         self.refresh()
 
     # ------------------------------------------------------------------
+    # Studies data source (location row)
+    # ------------------------------------------------------------------
+    def _setup_location_row(self):
+        """Build the active-location label and the quick folder switch."""
+        location_row = QHBoxLayout()
+        location_row.setSpacing(8)
+
+        self.data_location_label = QLabel("Studies location: unknown")
+        set_test_id(
+            self.data_location_label,
+            "page.studies.dataLocationLabel",
+            accessible_name="Studies data location",
+        )
+        self.data_location_label.setAccessibleDescription(
+            "Folder currently searched for investigations and studies"
+        )
+        set_ui_role(self.data_location_label, "muted")
+        self.data_location_label.setWordWrap(True)
+        location_row.addWidget(self.data_location_label, 1)
+
+        self.choose_folder_btn = ActionButton(
+            "Choose folder…",
+            test_id="page.studies.chooseFolderButton",
+            accessible_name="Choose studies folder",
+        )
+        self.choose_folder_btn.setAccessibleDescription(
+            "Select a folder whose investigations or studies this page should show"
+        )
+        self.choose_folder_btn.clicked.connect(self._on_choose_studies_folder)
+        location_row.addWidget(self.choose_folder_btn)
+
+        self.add_layout(location_row)
+
+        self.data_source_message_label = QLabel("")
+        set_test_id(
+            self.data_source_message_label,
+            "page.studies.dataSourceMessageLabel",
+            accessible_name="Studies location status",
+        )
+        self.data_source_message_label.setAccessibleDescription(
+            "Outcome of the last studies-location selection"
+        )
+        self.data_source_message_label.setWordWrap(True)
+        set_ui_role(self.data_source_message_label, "muted")
+        self.add_widget(self.data_source_message_label)
+
+        self._update_location_display()
+        self._refresh_source_message()
+
+    def _update_location_display(self):
+        """Show the active location + provenance (never an absolute path for
+        the default root, which keeps visual baselines machine-independent)."""
+        info = self.main_window.get_active_studies_source()
+        if info.is_default:
+            self.data_location_label.setText("Studies location: default investigations root")
+        else:
+            self.data_location_label.setText(f"Studies location: {info.path} (custom)")
+        self.data_location_label.setToolTip(str(info.path))
+        self.choose_folder_btn.setToolTip(
+            f"Current location: {info.path}\nChoose a different folder…"
+        )
+
+    def _refresh_source_message(self):
+        """Reset the inline status line to the active source's summary."""
+        info = self.main_window.get_active_studies_source()
+        if info.is_default:
+            self.data_source_message_label.setText(
+                "Using the default investigations root. Choose a folder to load "
+                "studies from elsewhere."
+            )
+            set_ui_role(self.data_source_message_label, "muted")
+        else:
+            self.data_source_message_label.setText(info.message)
+            set_ui_role(self.data_source_message_label, "success")
+
+    def _show_source_result(self, info):
+        """Render a selection outcome inline (success summary or error)."""
+        if info.valid:
+            self.data_source_message_label.setText(info.message)
+            set_ui_role(self.data_source_message_label, "success")
+        else:
+            self.data_source_message_label.setText(
+                f"{info.message} Keeping the previous location."
+            )
+            set_ui_role(self.data_source_message_label, "error")
+        self._update_location_display()
+
+    def _on_choose_studies_folder(self):
+        """Open a directory chooser and apply the picked folder immediately."""
+        start = str(self.main_window.get_active_studies_source().path)
+        folder = QFileDialog.getExistingDirectory(self, "Select studies folder", start)
+        if folder:
+            self.set_studies_root(folder)
+
+    def set_studies_root(self, path):
+        """Apply *path* through the main window and refresh this page.
+
+        Public, dialog-free entry point used by tests and programmatic callers.
+        Returns the :class:`~utils.studies_source.StudiesSourceInfo` probe.
+        """
+        info = self.main_window.set_studies_root(path)
+        self._show_source_result(info)
+        return info
+
+    def reset_studies_root(self):
+        """Restore the profile default and refresh this page."""
+        info = self.main_window.reset_studies_root()
+        self._show_source_result(info)
+        return info
+
+    # ------------------------------------------------------------------
     # Profile binding helpers
     # ------------------------------------------------------------------
 
@@ -382,6 +499,11 @@ class StudiesPage(ScrollablePage):
         the binding block is read per investigation (never inferred from the
         live profile), so bound/unbound/mismatch state stays honest.
         """
+        self._update_location_display()
+        # Keep the inline summary in sync with the active source (a change
+        # made from Settings applies through MainWindow and lands here).
+        self._refresh_source_message()
+
         # Save current selection
         selected_items = self.tree.selectedItems()
         selected_data = None
@@ -571,6 +693,19 @@ class StudiesPage(ScrollablePage):
         item = selected[0]
         item_type = item.text(1)
         item_name = item.text(0)
+
+        dm = self.main_window.get_directory_manager()
+        # A direct studies folder is surfaced under a synthetic investigation
+        # id; deleting that "investigation" would remove the user's folder.
+        if item_type == "Investigation" and dm.is_synthetic_investigation(item.text(2)):
+            QMessageBox.information(
+                self,
+                "Studies Folder",
+                "This entry groups the selected studies folder and has no "
+                "investigation data of its own. Delete individual studies or "
+                "choose a different studies location instead.",
+            )
+            return
 
         # Confirm deletion
         reply = QMessageBox.question(

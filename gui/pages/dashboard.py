@@ -135,6 +135,19 @@ class DashboardPage(ScrollablePage):
         self.profile_label.setStyleSheet("padding: 4px;")
         context_layout.addWidget(self.profile_label)
 
+        self.data_source_label = QLabel("Studies location: default investigations root")
+        set_test_id(
+            self.data_source_label,
+            "page.dashboard.dataLocationLabel",
+            accessible_name="Studies data location",
+        )
+        self.data_source_label.setAccessibleDescription(
+            "Folder currently searched for investigations and studies"
+        )
+        set_ui_role(self.data_source_label, "muted")
+        self.data_source_label.setStyleSheet("padding: 4px;")
+        context_layout.addWidget(self.data_source_label)
+
         self.investigation_label = QLabel("No investigation selected")
         set_ui_role(self.investigation_label, "muted")
         self.investigation_label.setStyleSheet("padding: 4px;")
@@ -226,6 +239,19 @@ class DashboardPage(ScrollablePage):
         self.profile_label.setToolTip(
             f"Root: {identity.root}\nSource: {identity.source}\nNamespace: {identity.namespace}"
         )
+
+        # Studies location (data-source provenance; default keeps the label
+        # machine-independent, custom shows the selected absolute folder).
+        get_source = getattr(self.main_window, "get_active_studies_source", None)
+        if callable(get_source):
+            info = get_source()
+            if info.is_default:
+                self.data_source_label.setText(
+                    "Studies location: default investigations root"
+                )
+            else:
+                self.data_source_label.setText(f"Studies location: {info.path} (custom)")
+            self.data_source_label.setToolTip(str(info.path))
 
         # Update context
         inv_id = self.main_window.current_investigation

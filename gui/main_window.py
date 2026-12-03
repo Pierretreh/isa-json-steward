@@ -35,6 +35,12 @@ from utils.directory_manager import DirectoryManager  # noqa: E402
 from utils.logging_config import get_logger  # noqa: E402
 from utils.ontology_manager import OntologyManager  # noqa: E402
 from utils.profile_binding import ProfileBinding, binding_matches, read_binding  # noqa: E402
+from utils.studies_source import (  # noqa: E402
+    STUDIES_ROOT_SETTING,
+    StudiesSourceInfo,
+    apply_studies_source,
+    probe_studies_source,
+)
 from utils.template_index import generate_template_index, write_template_index  # noqa: E402
 
 logger = get_logger(__name__)
@@ -48,6 +54,12 @@ class MainWindow(QMainWindow):
         self.app = app
         self.dm: DirectoryManager = DirectoryManager()
         self.om: OntologyManager = OntologyManager()
+
+        # Active studies source (default investigations root unless the user
+        # saved a custom folder in QSettings).  Resolved BEFORE pages are
+        # created so their initial refresh() sees the selected location.
+        self._studies_source: StudiesSourceInfo = self._build_default_studies_source()
+        self._restore_studies_source()
 
         # Current context
         self.current_investigation: Optional[str] = None
@@ -391,6 +403,135 @@ class MainWindow(QMainWindow):
         # Update all pages
         for page in self.pages.values():
             page.set_study(study_id)
+
+    # ------------------------------------------------------------------
+    # Studies location (user-selected data source)
+    # ------------------------------------------------------------------
+    def _build_default_studies_source(self) -> StudiesSourceInfo:
+        """Return the probe description of the profile's default root."""
+        return probe_studies_source(
+            None, default_root=self.dm.get_default_investigations_root()
+        )
+
+    def _read_studies_root_setting(self) -> Optional[str]:
+        """Return the persisted custom studies root (``None`` when unset)."""
+        settings = getattr(self.app, "settings", None)
+        if settings is None:
+            return None
+        value = settings.value(STUDIES_ROOT_SETTING, "", str)
+        text = str(value).strip() if value is not None else ""
+        return text or None
+
+    def _write_studies_root_setting(self, value: Optional[str]) -> None:
+        """Persist/clear the custom studies root in QSettings.
+
+        Only this QSettings key changes -- ``config/settings.json`` is never
+        touched (U-02).
+        """
+        settings = getattr(self.app, "settings", None)
+        if settings is None:
+            return
+        if value:
+            settings.setValue(STUDIES_ROOT_SETTING, str(value))
+            return
+        remove = getattr(settings, "remove", None)
+        if callable(remove):
+            remove(STUDIES_ROOT_SETTING)
+        else:  # minimal stubs (tests) only implement setValue
+            settings.setValue(STUDIES_ROOT_SETTING, "")
+
+    def _restore_studies_source(self) -> None:
+        """Apply the persisted custom source at startup (graceful fallback)."""
+        saved = self._read_studies_root_setting()
+        if saved is None:
+            self._studies_source = self._build_default_studies_source()
+            return
+        info = probe_studies_source(
+            saved, default_root=self.dm.get_default_investigations_root()
+        )
+        if info.valid:
+            apply_studies_source(self.dm, info)
+            self._studies_source = info
+            return
+        logger.warning(
+            "Saved studies location is unavailable (%s); using the default root",
+            info.message,
+        )
+        self._studies_source = self._build_default_studies_source()
+
+    def get_active_studies_source(self) -> StudiesSourceInfo:
+        """Return the currently active studies source description."""
+        return self._studies_source
+
+    def get_studies_root(self) -> Path:
+        """Return the folder the studies pages currently read from."""
+        return self._studies_source.path
+
+    def set_studies_root(self, path) -> StudiesSourceInfo:
+        """Select a studies/investigations folder and apply it immediately.
+
+        The folder may be any absolute path outside the project.  An invalid
+        selection returns a non-valid probe, keeps the previous source and
+        reports the reason; a valid one is applied to the shared
+        ``DirectoryManager``, persisted in QSettings and reflected in the
+        Studies/Dashboard pages without a restart.
+        """
+        if path is None or not str(path).strip():
+            return self.reset_studies_root()
+
+        info = probe_studies_source(
+            path, default_root=self.dm.get_default_investigations_root()
+        )
+        if not info.valid:
+            if hasattr(self, "status_bar"):
+                self.status_bar.show_message(
+                    f"Studies location not changed: {info.message}", 8000
+                )
+            logger.warning("Rejected studies location %s: %s", path, info.message)
+            return info
+
+        previous = self._studies_source
+        apply_studies_source(self.dm, info)
+        self._studies_source = info
+        self._write_studies_root_setting(str(info.path))
+        self._after_studies_source_change(previous, info)
+        if hasattr(self, "status_bar"):
+            self.status_bar.show_message(f"Studies location: {info.message}", 6000)
+        return info
+
+    def reset_studies_root(self) -> StudiesSourceInfo:
+        """Restore the profile's default investigations root."""
+        previous = self._studies_source
+        self.dm.clear_studies_source()
+        info = self._build_default_studies_source()
+        self._studies_source = info
+        self._write_studies_root_setting(None)
+        self._after_studies_source_change(previous, info)
+        if hasattr(self, "status_bar"):
+            self.status_bar.show_message("Studies location reset to the default", 4000)
+        return info
+
+    def _after_studies_source_change(
+        self, previous: StudiesSourceInfo, current: StudiesSourceInfo
+    ) -> None:
+        """Reset stale context and refresh the pages that show the source."""
+        if previous.path != current.path and self.pages:
+            # The previously opened investigation/study may not exist in the
+            # new source; clear it rather than leave pages pointing at data
+            # the studies tree no longer lists.
+            try:
+                self.set_study(None)
+                self.set_investigation(None)
+            except Exception:  # pragma: no cover - defensive
+                logger.error("Could not clear context after source change", exc_info=True)
+        for page_id in ("studies", "dashboard"):
+            page = self.pages.get(page_id) if self.pages else None
+            if page is None:
+                continue
+            try:
+                page.refresh()
+            except Exception:  # pragma: no cover - defensive
+                logger.error("Failed to refresh %s after source change", page_id, exc_info=True)
 
     def get_directory_manager(self) -> DirectoryManager:
         """Get the directory manager instance."""

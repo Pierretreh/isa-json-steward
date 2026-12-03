@@ -328,6 +328,10 @@ class NeutralElnSemantics:
         """Return ``None`` — use the generic detected treatment list."""
         return None
 
+    def attachment_assay_keys(self, eln: Dict[str, Any], frap_series: bool = False) -> List[str]:
+        """Return ``[]`` — no opinion; the built-in MIME routing applies."""
+        return []
+
     def provenance_comments(self, eln: Dict[str, Any]) -> List[Dict[str, str]]:
         """Return the generic ELN provenance and attachment-ledger comments."""
         return generic_eln_provenance_comments(eln)

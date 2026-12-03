@@ -96,6 +96,9 @@ class SettingsPage(ScrollablePage):
         # Active profile (read-only provenance; switching stays CLI/env-only)
         self._setup_profile_section()
 
+        # Data sources (user-selected studies location; applies immediately)
+        self._setup_data_sources_section()
+
         # Appearance Section
         self._setup_appearance_section()
 
@@ -158,6 +161,121 @@ class SettingsPage(ScrollablePage):
 
         profile_group.add_layout(profile_layout)
         self.add_widget(profile_group)
+
+    def _setup_data_sources_section(self):
+        """Set up the user-selected studies/investigations location.
+
+        This is a GUI preference stored in QSettings (``data/studies_root``)
+        and applied immediately -- it is deliberately NOT part of the
+        ``config/settings.json`` Save flow (U-02: no close-time/unmanaged
+        config writes).
+        """
+        self.add_widget(SectionHeader("Data Sources"))
+
+        group = CollapsibleGroupBox("Studies Location")
+        layout = self._make_form_layout()
+
+        self.studies_root_picker = PathPicker()
+        set_test_id(
+            self.studies_root_picker,
+            "page.settings.studiesRootPicker",
+            accessible_name="Studies location",
+        )
+        self.studies_root_picker.setAccessibleDescription(
+            "Folder whose investigations or studies the application displays"
+        )
+        self.studies_root_picker.set_placeholder_text("Use the profile default")
+        self.studies_root_picker.set_must_exist(True)
+        self.studies_root_picker.pathCommitted.connect(self._on_studies_root_committed)
+        layout.addRow("Studies Location:", self.studies_root_picker)
+
+        self.studies_root_hint = QLabel("")
+        set_test_id(
+            self.studies_root_hint,
+            "page.settings.studiesRootHintLabel",
+            accessible_name="Studies location status",
+        )
+        self.studies_root_hint.setAccessibleDescription(
+            "Which studies location is active and how many investigations/studies it holds"
+        )
+        self.studies_root_hint.setWordWrap(True)
+        set_ui_role(self.studies_root_hint, "muted")
+        layout.addRow(self.studies_root_hint)
+
+        self.use_default_studies_root_btn = ActionButton(
+            "Use default",
+            test_id="page.settings.useDefaultStudiesRootButton",
+            accessible_name="Use the default studies location",
+        )
+        self.use_default_studies_root_btn.setAccessibleDescription(
+            "Reset the studies location to the profile's default investigations root"
+        )
+        self.use_default_studies_root_btn.clicked.connect(self._on_use_default_studies_root)
+        layout.addRow(self.use_default_studies_root_btn)
+
+        group.add_layout(layout)
+        self.add_widget(group)
+
+        self._updating_studies_root = False
+        self._studies_root_committed_text = ""
+        self._update_studies_root_widgets(self.main_window.get_active_studies_source())
+
+    def _update_studies_root_widgets(self, info):
+        """Reflect *info* in the picker + hint without triggering a re-apply."""
+        active = self.main_window.get_active_studies_source()
+        self._updating_studies_root = True
+        try:
+            # Empty text + placeholder means "profile default"; avoids
+            # embedding a machine-specific absolute path in the default UI
+            # (visual baselines).
+            self.studies_root_picker.set_path("" if active.is_default else str(active.path))
+            self._studies_root_committed_text = self.studies_root_picker.path()
+        finally:
+            self._updating_studies_root = False
+
+        self.studies_root_hint.setToolTip(str(active.path))
+        if info.valid:
+            if info.is_default:
+                set_ui_role(self.studies_root_hint, "muted")
+                self.studies_root_hint.setText(
+                    "Using the default investigations root. Pick a folder to load "
+                    "studies from elsewhere; changes apply immediately."
+                )
+            else:
+                set_ui_role(self.studies_root_hint, "success")
+                self.studies_root_hint.setText(f"Custom location · {info.message}")
+        else:
+            set_ui_role(self.studies_root_hint, "error")
+            self.studies_root_hint.setText(f"{info.message} Keeping the previous location.")
+
+    def _on_studies_root_committed(self, path: str):
+        """Apply a folder chosen/confirmed in the picker.
+
+        ``editingFinished`` fires on focus-out too, so unchanged text must not
+        re-probe/re-apply (and must never write QSettings during teardown).
+        """
+        if self._updating_studies_root:
+            return
+        if path.strip() == self._studies_root_committed_text.strip():
+            return
+        self.apply_studies_root(path)
+
+    def _on_use_default_studies_root(self):
+        """Reset the studies location to the profile default."""
+        self.apply_studies_root(None)
+
+    def apply_studies_root(self, path):
+        """Apply *path* immediately (``None``/empty restores the default).
+
+        Public, dialog-free entry point used by tests and programmatic callers.
+        Returns the probe result from the main window.
+        """
+        if path is None or not str(path).strip():
+            info = self.main_window.reset_studies_root()
+        else:
+            info = self.main_window.set_studies_root(path)
+        self._update_studies_root_widgets(info)
+        return info
 
     def _load_config_from_file(self):
         """Load configuration from the settings config file.
@@ -1184,6 +1302,9 @@ class SettingsPage(ScrollablePage):
         self.backup_count_spin.setValue(5)
         self.backup_on_save_check.setChecked(True)
 
+        # Data sources: reset applies immediately (QSettings-backed).
+        self.apply_studies_root(None)
+
         # Directories
         self.base_path_picker.set_path(".")
         self.investigations_root_edit.setText("investigations")
@@ -1233,6 +1354,8 @@ class SettingsPage(ScrollablePage):
         """Called when the page is shown."""
         # Reload config from file
         self._load_config_from_file()
+        # Pick up a location changed from the Studies page while away.
+        self._update_studies_root_widgets(self.main_window.get_active_studies_source())
 
     def on_exit(self):
         """Called when the page is hidden."""

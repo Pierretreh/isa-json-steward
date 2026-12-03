@@ -23,6 +23,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from .studies_source import (
+    KIND_INVESTIGATIONS_ROOT,
+    KIND_SINGLE_INVESTIGATION,
+    KIND_STUDIES_FOLDER,
+    looks_like_investigation,
+)
 from .validation import is_safe_id
 
 logger = logging.getLogger(__name__)
@@ -76,6 +82,14 @@ class DirectoryManager:
         self._config: Dict = {}
         self._settings: Dict = {}
 
+        # Optional user-selected studies source (GUI "studies location").
+        # ``None`` means "use the profile/project default investigations root".
+        self._studies_source_kind: Optional[str] = None
+        self._studies_source_root: Optional[Path] = None
+        self._studies_source_ids: List[str] = []
+        self._studies_source_investigation_id: Optional[str] = None
+        self._studies_source_studies_root: Optional[Path] = None
+
         # Load configuration
         self._load_config()
 
@@ -125,9 +139,92 @@ class DirectoryManager:
     # ----------------------------------------------------------------------
     # Path Resolution Methods
     # ----------------------------------------------------------------------
-    def get_investigations_root(self) -> Path:
-        """Get the investigations root directory path."""
+    # ----------------------------------------------------------------------
+    # Studies source override (GUI: user-selected external folder)
+    # ----------------------------------------------------------------------
+    def get_default_investigations_root(self) -> Path:
+        """Return the configured default investigations root.
+
+        Unlike :meth:`get_investigations_root`, this always ignores an active
+        user-selected studies source, so it is the safe "Use default" target.
+        """
         return self.base_path / str(self._config.get("investigations_root", "investigations"))
+
+    def set_studies_source(
+        self,
+        kind: str,
+        root: Path,
+        investigation_ids: Optional[List[str]] = None,
+        synthetic_investigation_id: Optional[str] = None,
+        studies_root: Optional[Path] = None,
+    ) -> None:
+        """Point this manager at a user-selected studies/investigations folder.
+
+        Args:
+            kind: One of the ``KIND_*`` constants from
+                :mod:`utils.studies_source` (investigations root, single
+                investigation, or direct studies folder).
+            root: The resolved folder the source reads from.
+            investigation_ids: Investigation ids exposed by the source.
+            synthetic_investigation_id: Id of the in-memory container used for
+                a direct studies folder / single investigation.
+            studies_root: Explicit studies directory for the single/studies
+                folder shapes; ``None`` for an investigations root.
+        """
+        if kind not in (
+            KIND_INVESTIGATIONS_ROOT,
+            KIND_SINGLE_INVESTIGATION,
+            KIND_STUDIES_FOLDER,
+        ):
+            raise ValueError(f"Unsupported studies source kind: {kind!r}")
+        self._studies_source_kind = kind
+        self._studies_source_root = Path(root).resolve()
+        self._studies_source_ids = [str(inv_id) for inv_id in (investigation_ids or [])]
+        self._studies_source_investigation_id = synthetic_investigation_id
+        self._studies_source_studies_root = (
+            Path(studies_root).resolve() if studies_root is not None else None
+        )
+
+    def clear_studies_source(self) -> None:
+        """Drop the user-selected source and fall back to the default root."""
+        self._studies_source_kind = None
+        self._studies_source_root = None
+        self._studies_source_ids = []
+        self._studies_source_investigation_id = None
+        self._studies_source_studies_root = None
+
+    def has_custom_studies_source(self) -> bool:
+        """Whether a user-selected studies source is currently active."""
+        return self._studies_source_kind is not None
+
+    def is_synthetic_investigation(self, investigation_id: str) -> bool:
+        """Whether *investigation_id* is the in-memory direct-studies container.
+
+        A direct studies folder has no investigation directory/JSON; the GUI
+        exposes its studies under a synthetic id.  That container must never be
+        "deleted" (that would recursively remove the user's chosen folder).
+        """
+        return (
+            self._studies_source_kind == KIND_STUDIES_FOLDER
+            and investigation_id == self._studies_source_investigation_id
+        )
+
+    def get_investigations_root(self) -> Path:
+        """Get the investigations root directory path.
+
+        With an active user-selected source this returns the resolved readable
+        root (for a single investigation folder: its parent; for a direct
+        studies folder: the folder itself).  Write targets that must stay in
+        the project tree use :meth:`get_default_investigations_root`.
+        """
+        root = self._studies_source_root
+        if self._studies_source_kind == KIND_INVESTIGATIONS_ROOT and root is not None:
+            return root
+        if self._studies_source_kind == KIND_SINGLE_INVESTIGATION and root is not None:
+            return root.parent
+        if self._studies_source_kind == KIND_STUDIES_FOLDER and root is not None:
+            return root
+        return self.get_default_investigations_root()
 
     def get_investigation_path(self, investigation_id: str) -> Path:
         """
@@ -142,7 +239,26 @@ class DirectoryManager:
         if not is_safe_id(investigation_id):
             logger.error(f"Invalid investigation ID: {investigation_id}")
             raise ValueError(f"Invalid investigation ID: {investigation_id}")
-        return self.get_investigations_root() / investigation_id
+
+        root = self._studies_source_root
+        if self._studies_source_kind in (
+            KIND_SINGLE_INVESTIGATION,
+            KIND_STUDIES_FOLDER,
+        ):
+            if root is not None and investigation_id == self._studies_source_investigation_id:
+                return root
+            # Unknown ids in a restricted source resolve against the default
+            # tree so an explicit "create investigation" never writes into the
+            # selected data folder by accident.
+            logger.warning(
+                "Investigation %s is not part of the active studies source; "
+                "using the default investigations root",
+                investigation_id,
+            )
+            return self.get_default_investigations_root() / investigation_id
+        if self._studies_source_kind == KIND_INVESTIGATIONS_ROOT and root is not None:
+            return root / investigation_id
+        return self.get_default_investigations_root() / investigation_id
 
     def get_studies_root(self, investigation_id: str) -> Path:
         """
@@ -154,6 +270,14 @@ class DirectoryManager:
         Returns:
             Path to the studies directory
         """
+        studies_root = self._studies_source_studies_root
+        if (
+            self._studies_source_kind
+            in (KIND_SINGLE_INVESTIGATION, KIND_STUDIES_FOLDER)
+            and studies_root is not None
+            and investigation_id == self._studies_source_investigation_id
+        ):
+            return studies_root
         return self.get_investigation_path(investigation_id) / "studies"
 
     def get_study_path(self, investigation_id: str, study_id: str) -> Path:
@@ -385,6 +509,14 @@ class DirectoryManager:
         if not studies_root.exists():
             return []
 
+        if self._studies_source_kind == KIND_STUDIES_FOLDER:
+            # A direct studies folder only exposes real study directories.
+            return [
+                d.name
+                for d in studies_root.iterdir()
+                if d.is_dir() and (d / "study.json").is_file()
+            ]
+
         return [d.name for d in studies_root.iterdir() if d.is_dir()]
 
     def list_investigations(self) -> List[str]:
@@ -394,6 +526,23 @@ class DirectoryManager:
         Returns:
             List of investigation identifiers
         """
+        if self._studies_source_kind in (
+            KIND_SINGLE_INVESTIGATION,
+            KIND_STUDIES_FOLDER,
+        ):
+            return list(self._studies_source_ids)
+
+        if (
+            self._studies_source_kind == KIND_INVESTIGATIONS_ROOT
+            and self._studies_source_root is not None
+        ):
+            root = self._studies_source_root
+            if not root.exists():
+                return []
+            return sorted(
+                d.name for d in root.iterdir() if d.is_dir() and looks_like_investigation(d)
+            )
+
         inv_root = self.get_investigations_root()
         if not inv_root.exists():
             return []
@@ -550,6 +699,12 @@ class DirectoryManager:
         # Validate ID to prevent path traversal
         if not is_safe_id(investigation_id):
             logger.error(f"Invalid investigation ID: {investigation_id}")
+            return False
+
+        if self.is_synthetic_investigation(investigation_id):
+            logger.warning(
+                "Refusing to delete the synthetic container of a direct studies folder"
+            )
             return False
 
         inv_path = self.get_investigation_path(investigation_id)

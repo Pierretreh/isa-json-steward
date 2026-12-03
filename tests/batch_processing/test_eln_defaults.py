@@ -143,6 +143,11 @@ class TestNeutralSemantics:
             == "Default text"
         )
 
+    def test_attachment_assay_keys_have_no_opinion(self):
+        semantics = NeutralElnSemantics()
+        assert semantics.attachment_assay_keys({"docId": "1"}) == []
+        assert semantics.attachment_assay_keys({"docId": "1"}, frap_series=True) == []
+
 
 @pytest.mark.unit
 class TestNeutralRuleHelpers:

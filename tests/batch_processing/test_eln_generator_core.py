@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from utils.batch.eln_defaults import neutral_well_conditions
+from utils.batch.eln_defaults import NeutralElnSemantics, neutral_well_conditions
 from utils.batch.isa_json_generator import ISAJsonGenerator
 from utils.config_loader import get_profile
 
@@ -201,3 +201,138 @@ class TestNoteOnlyRecord:
         assert study.factors == []
         for sample in study.materials["samples"]:
             assert not sample.get("factorValues")
+
+
+def _eln_with_attachments(*names: str) -> dict:
+    """Return a minimal ELN sidecar carrying *names* as present attachments."""
+    return {
+        "docId": "3001",
+        "title": "Attachment routing",
+        "plain_text": "Signal recorded during the run.",
+        "conditions": [],
+        "attachment_records": [
+            {
+                "present": True,
+                "copied": True,
+                "extension": Path(name).suffix.lstrip("."),
+                "fileName": name,
+                "name": name,
+            }
+            for name in names
+        ],
+    }
+
+
+class TestAttachmentAssayKeysHook:
+    """The optional semantics hook replaces (never unions) MIME routing."""
+
+    def test_neutral_semantics_keep_builtin_routing(self, generator, neutral_profile):
+        keys = generator._attachment_assay_keys(_eln_with_attachments("analysis.xlsx"))
+        assert keys == ["fluorescence"]
+
+    def test_profile_keys_replace_builtin_routing(self, generator, neutral_profile, monkeypatch):
+        class StubSemantics(NeutralElnSemantics):
+            def attachment_assay_keys(self, eln, frap_series=False):
+                return ["custom_assay"]
+
+        monkeypatch.setattr(get_profile(), "get_eln_semantics", lambda: StubSemantics())
+        keys = generator._attachment_assay_keys(_eln_with_attachments("analysis.xlsx"))
+        # A non-empty hook result replaces the MIME map instead of unioning.
+        assert keys == ["custom_assay"]
+        assert "fluorescence" not in keys
+
+    def test_custom_extension_is_routed_by_the_hook(self, generator, neutral_profile, monkeypatch):
+        class StubSemantics(NeutralElnSemantics):
+            def attachment_assay_keys(self, eln, frap_series=False):
+                return ["custom_assay"]
+
+        monkeypatch.setattr(get_profile(), "get_eln_semantics", lambda: StubSemantics())
+        keys = generator._attachment_assay_keys(_eln_with_attachments("read.ab1"))
+        assert keys == ["custom_assay"]
+
+    def test_empty_hook_result_keeps_builtin_routing(self, generator, neutral_profile, monkeypatch):
+        class StubSemantics(NeutralElnSemantics):
+            def attachment_assay_keys(self, eln, frap_series=False):
+                return []
+
+        monkeypatch.setattr(get_profile(), "get_eln_semantics", lambda: StubSemantics())
+        keys = generator._attachment_assay_keys(_eln_with_attachments("analysis.xlsx"))
+        assert keys == ["fluorescence"]
+
+    def test_object_without_the_hook_keeps_builtin_routing(
+        self, generator, neutral_profile, monkeypatch
+    ):
+        monkeypatch.setattr(get_profile(), "get_eln_semantics", lambda: object())
+        keys = generator._attachment_assay_keys(_eln_with_attachments("analysis.xlsx"))
+        assert keys == ["fluorescence"]
+
+    def test_raising_hook_falls_back_to_builtin_routing(
+        self, generator, neutral_profile, monkeypatch
+    ):
+        class StubSemantics(NeutralElnSemantics):
+            def attachment_assay_keys(self, eln, frap_series=False):
+                raise RuntimeError("hook failed")
+
+        monkeypatch.setattr(get_profile(), "get_eln_semantics", lambda: StubSemantics())
+        keys = generator._attachment_assay_keys(_eln_with_attachments("analysis.xlsx"))
+        assert keys == ["fluorescence"]
+
+    def test_hook_receives_frap_series(self, generator, neutral_profile, monkeypatch):
+        seen = {}
+
+        class StubSemantics(NeutralElnSemantics):
+            def attachment_assay_keys(self, eln, frap_series=False):
+                seen["frap_series"] = frap_series
+                return []
+
+        monkeypatch.setattr(get_profile(), "get_eln_semantics", lambda: StubSemantics())
+        generator._attachment_assay_keys(_eln_with_attachments("deck.pptx"), frap_series=True)
+        assert seen["frap_series"] is True
+
+
+class TestElnAssayKeywordVeto:
+    """``-phrase`` entries in profile keywords veto their key."""
+
+    @staticmethod
+    def _patch_keywords(monkeypatch, keywords):
+        monkeypatch.setattr(get_profile(), "get_eln_text_assay_keywords", lambda: keywords)
+        monkeypatch.setattr(
+            get_profile(),
+            "get_type_to_template",
+            lambda: {key: f"{key}.json" for key in keywords},
+        )
+
+    def test_veto_suppresses_a_matching_key(self, generator, neutral_profile, monkeypatch):
+        self._patch_keywords(
+            monkeypatch,
+            {"custom_assay": ["example_keyword", "-excluded phrase"]},
+        )
+        eln = {"title": "Run", "plain_text": "example_keyword plus excluded phrase"}
+        assert generator._eln_assay_keys(eln) == []
+
+    def test_key_is_assigned_without_the_veto_phrase(self, generator, neutral_profile, monkeypatch):
+        self._patch_keywords(
+            monkeypatch,
+            {"custom_assay": ["example_keyword", "-excluded phrase"]},
+        )
+        eln = {"title": "Run", "plain_text": "example_keyword was used"}
+        assert generator._eln_assay_keys(eln) == ["custom_assay"]
+
+    def test_veto_only_affects_its_own_key(self, generator, neutral_profile, monkeypatch):
+        self._patch_keywords(
+            monkeypatch,
+            {
+                "custom_assay": ["example_keyword", "-excluded phrase"],
+                "other_assay": ["other_keyword"],
+            },
+        )
+        eln = {
+            "title": "Run",
+            "plain_text": "example_keyword and other_keyword with excluded phrase",
+        }
+        assert generator._eln_assay_keys(eln) == ["other_assay"]
+
+    def test_matching_is_word_bounded(self, generator, neutral_profile, monkeypatch):
+        self._patch_keywords(monkeypatch, {"custom_assay": ["example_keyword"]})
+        eln = {"title": "Run", "plain_text": "example_keywords were used"}
+        assert generator._eln_assay_keys(eln) == []

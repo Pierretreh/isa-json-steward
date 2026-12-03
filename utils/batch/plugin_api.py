@@ -270,6 +270,10 @@ class ElnSemantics(Protocol):
     section 5.2 of the refactor plan are required by the contract; the
     additional hooks below are optional extensions used by the real profile.
 
+    Attachment routing is one of those optional extensions
+    (:meth:`attachment_assay_keys`): returning an empty list means "no
+    opinion", and the generator keeps its built-in MIME/extension routing.
+
     Mutation contract
     -----------------
     The hooks mutate the dictionaries passed in — they never return new
@@ -405,6 +409,21 @@ class ElnSemantics(Protocol):
 
     def treatment_panel(self, exp_meta: Dict[str, Any]) -> Optional[List[str]]:
         """Return the arm-level treatment panel to use, or ``None``."""
+        ...
+
+    def attachment_assay_keys(self, eln: Dict[str, Any], frap_series: bool = False) -> List[str]:
+        """Return profile-chosen assay keys for *eln*'s attachments.
+
+        Optional extension: returning an empty list (the neutral default)
+        means "no opinion" and leaves the generator's built-in
+        MIME/extension routing untouched.  A **non-empty** list *replaces*
+        that built-in routing for the whole record (it is not unioned with
+        it), so a profile can route an attachment to a key of its own
+        without also inheriting the built-in key for the same record.
+
+        *frap_series* is the generator's structured-series hint: whether the
+        record's conditions were mined as an imaging time series.
+        """
         ...
 
 

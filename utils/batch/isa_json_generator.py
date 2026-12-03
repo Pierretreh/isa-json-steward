@@ -1799,7 +1799,23 @@ class ISAJsonGenerator:
         Only profile assay types that own an assay template participate
         (``type_to_template``), and keywords shorter than three characters are
         ignored, so the free-text scan cannot invent assays from substrings
-        (e.g. ``pi`` inside ``pipetting``).  Matching is word-bounded.
+        (e.g. ``pi`` inside ``pipetting``).  Matching is case-insensitive and
+        word-bounded: a phrase only matches when no alphanumeric character
+        directly precedes or follows it.
+
+        Veto convention
+        ---------------
+        A keyword-list entry prefixed with ``-`` is a *veto*, not an
+        activation phrase::
+
+            "custom_assay": ["example_keyword", "-excluded phrase"]
+
+        If any veto phrase of a key matches, the key is skipped entirely —
+        even when one of its positive keywords also matches.  Veto phrases
+        obey the same three-character minimum and the same case-insensitive,
+        word-bounded rule as positive keywords, but never activate a key.
+        The neutral core config declares no vetoes, so behaviour is
+        unchanged without a profile.
         """
         try:
             templates = get_profile().get_type_to_template()
@@ -1813,15 +1829,31 @@ class ISAJsonGenerator:
         for key, keywords in keywords_map.items():
             if key not in templates:
                 continue
+            positives: List[str] = []
+            vetoes: List[str] = []
             for keyword in keywords or []:
-                keyword = str(keyword).strip().lower()
-                if len(keyword) < 3:
-                    continue
-                if re.search(r"(?<![a-z0-9])" + re.escape(keyword) + r"(?![a-z0-9])", text):
-                    if key not in keys:
-                        keys.append(key)
-                    break
+                raw = str(keyword).strip()
+                if raw.startswith("-"):
+                    phrase = raw[1:].strip().lower()
+                    if len(phrase) >= 3:
+                        vetoes.append(phrase)
+                elif len(raw) >= 3:
+                    positives.append(raw.lower())
+            if any(self._eln_keyword_mentioned(text, phrase) for phrase in vetoes):
+                continue
+            if any(self._eln_keyword_mentioned(text, phrase) for phrase in positives):
+                keys.append(key)
         return keys
+
+    @staticmethod
+    def _eln_keyword_mentioned(text: str, phrase: str) -> bool:
+        """Whether *phrase* occurs in the case-folded *text* as a whole word.
+
+        *text* must already be lowercased (the ELN prose scan lowercases it
+        once).  A phrase is rejected when an alphanumeric character directly
+        precedes or follows it, so ``pi`` does not match ``pipetting``.
+        """
+        return bool(re.search(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", text))
 
     def _eln_narrative_text(self, eln: Dict[str, Any]) -> str:
         """Return the ELN prose without attachment display-name lines.
@@ -1862,7 +1894,85 @@ class ISAJsonGenerator:
             return False
         return len(self._eln_narrative_text(eln)) < 80
 
-    def _attachment_assay_keys(self, eln: Dict[str, Any], frap_series: bool = False) -> List[str]:
+    def _attachment_assay_keys(
+        self,
+        eln: Dict[str, Any],
+        frap_series: bool = False,
+        semantics: Optional[Any] = None,
+    ) -> List[str]:
+        """Route attachments via the profile hook, else the built-in MIME map.
+
+        The optional :meth:`ElnSemantics.attachment_assay_keys` hook gets the
+        first say.  A **non-empty** result *replaces* the built-in routing
+        for the whole record (replace, never union), so a profile can route
+        an extension to a key of its own without also inheriting the
+        built-in key.
+
+        An absent hook, an empty list (the neutral default), a malformed
+        return value or an exception all mean "no opinion": the built-in
+        MIME/extension routing applies unchanged.  *semantics* is the
+        already-resolved semantics object when the caller has one; otherwise
+        the active profile's semantics are resolved lazily.
+        """
+        hook_keys = self._profile_attachment_assay_keys(
+            eln, frap_series=frap_series, semantics=semantics
+        )
+        if hook_keys:
+            return hook_keys
+        return self._builtin_attachment_assay_keys(eln, frap_series=frap_series)
+
+    def _profile_attachment_assay_keys(
+        self,
+        eln: Dict[str, Any],
+        frap_series: bool = False,
+        semantics: Optional[Any] = None,
+    ) -> List[str]:
+        """Return the profile hook's attachment keys, or ``[]`` for no opinion.
+
+        Guarded like every other optional plugin call in this module: a
+        missing hook, a non-callable attribute, a non-list result or an
+        exception never aborts the conversion — it logs a warning and yields
+        an empty list so the built-in routing applies.
+        """
+        if semantics is None:
+            try:
+                semantics = get_profile().get_eln_semantics()
+            except Exception:  # pragma: no cover - defensive
+                logger.warning(
+                    "Could not resolve ELN semantics; using built-in attachment routing",
+                    exc_info=True,
+                )
+                return []
+        hook = getattr(semantics, "attachment_assay_keys", None)
+        if not callable(hook):
+            return []
+        try:
+            result = hook(eln, frap_series=frap_series)
+        except Exception:
+            logger.warning(
+                "ELN semantics attachment_assay_keys failed for document %s; "
+                "using built-in attachment routing",
+                eln.get("docId"),
+                exc_info=True,
+            )
+            return []
+        if not isinstance(result, (list, tuple)):
+            logger.warning(
+                "ELN semantics attachment_assay_keys returned %s, expected a list; "
+                "using built-in attachment routing",
+                type(result).__name__,
+            )
+            return []
+        keys: List[str] = []
+        for raw in result:
+            key = str(raw or "").strip()
+            if key and key not in keys:
+                keys.append(key)
+        return keys
+
+    def _builtin_attachment_assay_keys(
+        self, eln: Dict[str, Any], frap_series: bool = False
+    ) -> List[str]:
         """Route attachment MIME/extension to assay keys (defect S6/S7).
 
         ``xlsx`` -> fluorescence measurement, ``pptx`` -> microscopy (FRAP
@@ -2067,7 +2177,7 @@ class ISAJsonGenerator:
         assay_keys = self._eln_assay_keys(eln)
         if frap_series and "frap" not in assay_keys:
             assay_keys.insert(0, "frap")
-        for key in self._attachment_assay_keys(eln, frap_series=frap_series):
+        for key in self._attachment_assay_keys(eln, frap_series=frap_series, semantics=semantics):
             if key not in assay_keys:
                 assay_keys.append(key)
         # The unconditional folder-name "microscopy" default is not evidence
