@@ -139,7 +139,7 @@ particular project) and works with or without a profile.
 
 | Kind | What it looks like | What to do |
 |------|--------------------|------------|
-| ResearchSpace ELN archive | `doc_*` folders of `archivalDocument` XML (optionally `manifest.txt`, `documentSchema.xsd`, `folderTree.xml`) | Materialize it with the ELN importer before batch conversion |
+| ResearchSpace ELN archive | `doc_*` folders of `archivalDocument` XML (optionally `manifest.txt`, `documentSchema.xsd`, `folderTree.xml`) | Select it in the batch dialog and press Start: the GUI materializes and converts it automatically |
 | Experiment folders | Top-level folders matching the profile's experiment pattern (`^E\d+` by default), each with data files | Run the batch pipeline directly |
 | ISA-JSON investigation | A JSON document containing `studies` (e.g. `investigation.json`) | Open/export it; batch conversion expects experiment folders |
 | Domain profile | `profile.json` plus a `config/` directory | Pass it with `--profile`; it is not a data root |
@@ -171,43 +171,51 @@ python -m utils.batch --data-root "path/to/data" --detect-only
 python -m utils.batch --data-root "path/to/data" --detect-only --json
 ```
 
-A normal batch run also prints one detection line before the pipeline, and
-warns when a ResearchSpace archive is passed straight to the converter instead
-of being materialized first:
+A normal batch run also prints one detection line before the pipeline. The
+GUI performs ELN materialization itself (see the ELN flow below); the optional
+headless importer prints the detection summary (documents, attachments
+present/missing, inline images, empty records) to stderr at startup, keeping
+its JSON result on stdout machine-parseable:
 
 ```bash
 python -m utils.batch.eln_archive --archive "path/to/export" --staging ./staging --dry-run
 ```
 
-The ELN archive importer prints the detection summary (documents, attachments
-present/missing, inline images, empty records) to stderr at startup, keeping
-its JSON result on stdout machine-parseable.
-
 Detection scans are bounded (top-level entries, directories and files) so a
 very large tree cannot stall the GUI or CLI; the reported file count is a
 lower bound once the scan cap is reached.
 
-### ELN archive flow (detect → materialize → batch)
+### ELN archive flow (one step in the GUI)
 
-A ResearchSpace ELN export is not a data root: materialize it first.
+A ResearchSpace ELN export is not a data root, but you no longer need to
+materialize it in a terminal:
 
-```bash
-# 1. Detect what you selected (no conversion)
-python -m utils.batch --data-root "path/to/export" --detect-only
+1. **Dashboard → Run Batch Pipeline**.
+2. Select the **unzipped** export folder (the one with `manifest.txt` and
+   `doc_*` records). Detection reports `ResearchSpace ELN archive`; a nested
+   archive root one level down is detected and used automatically.
+3. The **ELN archive** panel shows the auto-computed staging folder
+   (`%LOCALAPPDATA%\ISA-JSON Data Steward\staging\<archive>-<timestamp>` on
+   Windows; XDG/`~/.local/share` elsewhere). Edit it if needed; choose
+   **Include empty records** (default off) and **Keep staging tree** (default
+   on). Investigation id/title come from the archive name and stay editable.
+4. Pick the output directory and press **Start**. The log/progress bar show
+   `Preparing ELN archive… n/N` then the normal `Stage 1/7 …` pipeline. The
+   results view appears as usual and shows the staging path; the staging tree
+   is kept by default (also on failure) for diagnosis.
 
-# 2. Materialize the archive into experiment folders
-python -m utils.batch.eln_archive --archive "path/to/export" --staging ./staging
-
-# 3. Run the batch pipeline on the materialized folders
-python -m utils.batch --data-root ./staging --output-dir ./output --profile ./path/to/profile/
-```
+Selecting an already materialized staging tree (detected as `eln_staging`)
+skips materialization and converts its payload folders directly, so no
+`--experiment-pattern` guess is needed. Staging is never written inside the
+selected archive, and an existing non-empty staging folder is never
+overwritten.
 
 The profile supplies the archive's naming/condition/mining plugins; with no
 profile the importer still materializes records using neutral defaults
 (`<docId>_<slug>` folders, generic plate-map conditions, no prose mining).
 Attachments land under `attachments/` next to the materialized record, and a
 sidecar `<folder>.eln.json` carries the extracted conditions the generator
-merges into studies.
+merges into studies. The importer CLI remains available for scripts/CI.
 
 ## Tips for Scientists
 

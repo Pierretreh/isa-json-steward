@@ -139,20 +139,33 @@ isa-json-steward-batch --data-root ./data --output-dir ./output --bind-profile
 Re-running a conversion without `--bind-profile` is byte-identical to previous
 output.
 
-## ELN archive flow
+## ELN archive flow (one step in the GUI)
 
-A ResearchSpace ELN export is not a data root: detect it, materialize it into
-experiment folders, then run the batch pipeline.
+A ResearchSpace ELN export is not a data root, but the GUI handles both
+phases for you:
+
+1. Open **Dashboard → Run Batch Pipeline**.
+2. Select the **unzipped** export folder (containing `manifest.txt` and the
+   `doc_*` records). A nested archive root is detected and descended to
+   automatically.
+3. The dialog shows the **ELN archive** panel with an auto-computed
+   user-writable staging folder, an optional **Include empty records** checkbox
+   (default off) and a **Keep staging tree** option (default on). Investigation
+   id/title are derived from the archive name and remain editable.
+4. Choose the output directory and press **Start**. Progress shows
+   `Preparing ELN archive… n/N`, then the normal `Stage 1/7 …` pipeline; the
+   usual results view follows and displays the staging folder path.
+
+Selecting an already materialized staging tree (detected as `eln_staging`)
+skips materialization and converts its payload folders directly. Staging is
+never written inside the selected archive, and an existing non-empty staging
+folder is never overwritten (a suffixed sibling is used instead).
+
+The importer CLI remains available for scripts/CI:
 
 ```bash
-# 1. Detect the input kind (reports and exits; add --json for scripts)
-python -m utils.batch --data-root "path/to/export" --detect-only
-
-# 2. Materialize the archive into a staging tree of experiment folders
 python -m utils.batch.eln_archive --archive "path/to/export" --staging ./staging
-
-# 3. Run the batch pipeline on the materialized folders
-python -m utils.batch --data-root ./staging --output-dir ./output --profile ./path/to/profile/
+python -m utils.batch --data-root ./staging --output-dir ./output --folders <exact-staged-folder> ...
 ```
 
 Detection is generic and works without a profile. The importer writes one

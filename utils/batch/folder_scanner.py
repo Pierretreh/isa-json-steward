@@ -261,6 +261,51 @@ def resolve_folder_selection(
     )
 
 
+def resolve_explicit_folders(data_root, folder_names: List[str]) -> List[Path]:
+    """Resolve *folder_names* to exact directories, bypassing the pattern.
+
+    This is the explicit-folder path used by callers that already know the
+    concrete folder names (the ELN importer materializes deterministic
+    ``<docId>_<slug>`` folders, so guessing an ``--experiment-pattern`` is
+    unnecessary).  Matching is case-insensitive and independent of the
+    configured experiment pattern.
+
+    Args:
+        data_root: Directory containing the folders.
+        folder_names: Exact folder names to select.
+
+    Returns:
+        The selected directories in the caller's spec order (deduplicated).
+
+    Raises:
+        FolderSelectionError: When any spec matches no directory (with
+            closest-match suggestions).
+    """
+    root = Path(data_root)
+    specs = [str(name).strip() for name in (folder_names or []) if str(name).strip()]
+    if not specs:
+        return []
+    if not root.exists() or not root.is_dir():
+        raise FolderSelectionError(specs, {})
+
+    by_name = {p.name.lower(): p for p in sorted(root.iterdir()) if p.is_dir()}
+    selected: List[Path] = []
+    unknown: List[str] = []
+    suggestions: dict[str, list[str]] = {}
+    for spec in specs:
+        hit = by_name.get(spec.lower())
+        if hit is None:
+            unknown.append(spec)
+            suggestions[spec] = difflib.get_close_matches(
+                spec.lower(), list(by_name), n=3, cutoff=0.6
+            )
+        elif hit not in selected:
+            selected.append(hit)
+    if unknown:
+        raise FolderSelectionError(unknown, suggestions)
+    return selected
+
+
 class FolderScanner:
     """Scanner for discovering experiment folders."""
 
@@ -291,6 +336,7 @@ class FolderScanner:
         self,
         folder_names: Optional[List[str]] = None,
         exclude_folder_names: Optional[List[str]] = None,
+        explicit_folders: Optional[List[str]] = None,
     ) -> List[FolderMetadata]:
         """
         Scan for experiment folders in the data root.
@@ -302,13 +348,18 @@ class FolderScanner:
                 ``None`` = include all candidates (current behavior).
             exclude_folder_names: Optional folders to exclude (same matching
                 rules); removed from the selection.
+            explicit_folders: Optional exact folder names that bypass the
+                experiment pattern entirely (used for materialized ELN
+                staging, whose ``<docId>_<slug>`` names often do not match the
+                profile/default pattern).  Takes precedence over
+                *folder_names*.
 
         Returns:
             List of folder metadata for each experiment
 
         Raises:
-            FolderSelectionError: When any ``folder_names`` spec matches no
-                candidate (with closest-match suggestions).
+            FolderSelectionError: When any selection spec matches no
+                folder (with closest-match suggestions).
         """
         experiments: List[FolderMetadata] = []
 
@@ -316,7 +367,11 @@ class FolderScanner:
             self.logger.error(f"Data root does not exist: {self.data_root}")
             return experiments
 
-        if folder_names or exclude_folder_names:
+        explicit_dirs: Optional[set[Path]] = None
+        if explicit_folders:
+            explicit_dirs = set(resolve_explicit_folders(self.data_root, explicit_folders))
+            selected_dirs_set: Optional[set[Path]] = None
+        elif folder_names or exclude_folder_names:
             selected_dirs, unknown, suggestions = resolve_folder_selection(
                 self.data_root,
                 self._pattern,
@@ -335,14 +390,19 @@ class FolderScanner:
         else:
             selected_dirs_set = None  # None = scan everything (legacy behavior)
 
-        # Scan for experiment folders matching the configured pattern
+        # Scan for experiment folders matching the configured pattern, unless
+        # the caller supplied explicit folder names (which bypass it).
         for item in self.data_root.iterdir():
             if item.is_dir():
-                # Check if folder name matches the configured experiment pattern.
-                if not self._pattern.match(item.name):
-                    continue
-                if selected_dirs_set is not None and item not in selected_dirs_set:
-                    continue
+                if explicit_dirs is not None:
+                    if item not in explicit_dirs:
+                        continue
+                else:
+                    # Check if folder name matches the configured experiment pattern.
+                    if not self._pattern.match(item.name):
+                        continue
+                    if selected_dirs_set is not None and item not in selected_dirs_set:
+                        continue
                 metadata = self._extract_folder_metadata(item)
                 if metadata:
                     experiments.append(metadata)

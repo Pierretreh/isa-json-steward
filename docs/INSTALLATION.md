@@ -338,9 +338,9 @@ Detected kinds are `researchspace_eln`, `experiment_folders`, `eln_staging`,
 Detection is generic and works with or without a profile. `eln_staging` means
 the root is a tree materialized by `utils.batch.eln_archive` (payload folders
 with sibling `<folder>.eln.json` sidecars); the summary counts documents,
-condition lines and attachments (with missing binaries), so it is safe to run
-the batch conversion on it once the experiment pattern matches the folder names
-(or the profile default does).
+condition lines and attachments (with missing binaries). The GUI converts
+these folders directly by passing their exact names, so no experiment-pattern
+override is required; the CLI equivalent is `--folders`.
 
 ---
 
@@ -403,35 +403,61 @@ can list batch-created investigations. For scratch or demo output written with
 investigations**). The output directory, its manifests and
 `processing_report.json` are still written; `investigations/` is left untouched.
 
-### 5.2 Workflow B — ResearchSpace ELN archive
+### 5.2 Workflow B — ResearchSpace ELN archive (one step in the GUI)
 
-A ResearchSpace ELN export is **not** a data root. Detect it, materialize it
-into experiment folders, then run the batch pipeline on the materialized tree.
+A ResearchSpace ELN export is **not** a data root, but you no longer have to
+materialize it yourself: the GUI batch dialog does both phases for you.
+
+1. Open **Dashboard → Run Batch Pipeline** (or the batch action on the
+   Dashboard).
+2. Set **Data root** to the **unzipped** ResearchSpace export folder (the one
+   containing `manifest.txt` and the `doc_*` records). An export that nests the
+   real archive one level down is detected and descended to automatically.
+3. The dialog reports `ResearchSpace ELN archive` and shows the **ELN archive**
+   panel with an auto-computed, user-writable **staging folder**
+   (`%LOCALAPPDATA%\ISA-JSON Data Steward\staging\<archive>-<timestamp>` on
+   Windows; `$XDG_DATA_HOME/ISA-JSON Data Steward/staging/…` or
+   `~/.local/share/…` elsewhere). Edit it or pick another location if you like.
+4. Choose **Output directory** and, if wanted, **Include empty records**
+   (default off). Investigation id/title are derived from the archive name and
+   stay editable.
+5. Press **Start**. The progress bar/log show both phases
+   (`Preparing ELN archive… 12/55`, then `Stage 1/7 …`). The existing results
+   view appears when the conversion finishes, and the staging folder path is
+   shown in the results.
+
+The staging tree is kept by default (also on failure) so the run stays
+diagnosable; uncheck **Keep staging tree after a successful run** to remove it
+after success. **Do not register output in investigations** still opts out of
+linking the output into `investigations/` for scratch/demo runs. Staging is
+never written inside the selected archive.
+
+**Already materialized?** Select the staging folder instead. Detection reports
+`eln_staging` and Start converts its payload folders directly — no
+re-materialization and no `--experiment-pattern` guessing (the exact staged
+folder names are passed to the pipeline).
+
+#### Advanced/headless equivalent (optional)
+
+The importer CLI remains available for scripts and CI. Because staged folders
+are now passed explicitly, the old `--experiment-pattern` override is no longer
+required for a normal run:
 
 ```bat
-REM 1. Detect (read-only; prints a summary and exits)
-python -m utils.batch --data-root "C:\path\to\eln-export" --detect-only --json
-
-REM 2. Materialize into a staging tree (add --dry-run first to preview)
-python -m utils.batch.eln_archive ^
-  --archive "C:\path\to\eln-export" ^
-  --staging ".\staging" ^
-  --profile "%PROFILE_ROOT%" ^
-  --dry-run
-
+REM Prepare (optional --dry-run preview and --include-empty)
 python -m utils.batch.eln_archive ^
   --archive "C:\path\to\eln-export" ^
   --staging ".\staging" ^
   --profile "%PROFILE_ROOT%" ^
   --index ".\staging\eln_index.json"
 
-REM 3. Convert the materialized folders
+REM Convert exactly the staged folders (equivalent to the GUI flow)
 isa-json-steward-batch ^
   --data-root ".\staging" ^
   --output-dir ".\output\eln" ^
   --profile "%PROFILE_ROOT%" ^
   --investigation-id inv_eln_example ^
-  --experiment-pattern "^([A-Za-z]*\d+)" ^
+  --folders 1001_Measurement-run 1002_Documentation-note ^
   --bind-profile
 ```
 
@@ -449,17 +475,9 @@ Importer flags:
 
 Each materialized record becomes a folder named `<docId>_<slug>` with a
 sibling `<folder>.eln.json` sidecar holding the extracted conditions, and
-attachments under `attachments/`.
-
-**Why the `--experiment-pattern` override in step 3.** The neutral pattern is
-`^E(\d+)`. Materialized ELN folders start with a numeric or letter-prefixed
-document id, so `^([A-Za-z]*\d+)` captures either form without hard-coding a
-project prefix. The same override exists in the GUI: the batch dialog has an
-**Experiment folder pattern** field, prefilled from the active profile's
-`experiment_folder.pattern` (neutral default `^E(\d+)`), and detection re-runs
-when you edit it. A materialized staging root is also recognised directly:
-detection reports `eln_staging` (with document, condition-line and attachment
-counts) instead of "Unrecognised input".
+attachments under `attachments/`. The batch CLI's `--folders` accepts exact
+folder names and bypasses the experiment pattern, so materialized names no
+longer need a custom `--experiment-pattern`.
 
 ### 5.3 Validate a single generated study
 
@@ -552,8 +570,8 @@ previous run; binding never changes study output, only the investigation-level
 | CZI / whole-slide / LIF conversion fails | `conversion` extra missing | `python -m pip install -e ".[conversion]"`. |
 | Very long paths or Unicode paths fail on Windows | Console encoding or `MAX_PATH` | `set "PYTHONUTF8=1"` and use shorter roots (e.g. `C:\data`). |
 | Git refuses to work in the checkout ("dubious ownership") | Repository owned by a different user / network share | `git config --global --add safe.directory "<path>"`. |
-| Batch warns that the selected root is a ResearchSpace archive | Archive passed straight to the converter | Materialize first: `python -m utils.batch.eln_archive …`, then run batch on the staging tree. |
-| Detection says "Unrecognised input" for a materialized ELN folder | The root has neither `<folder>.eln.json` sidecars nor folders matching the experiment pattern | Materialize it with `python -m utils.batch.eln_archive` (the staging root detects as `eln_staging`); if the folders still miss, set the pattern — GUI **Experiment folder pattern** field or `--experiment-pattern "^([A-Za-z]*\d+)"`. |
+| Batch warns that the selected root is a ResearchSpace archive | Archive passed straight to the batch CLI instead of the GUI | In the GUI, select the archive and press **Start** (it materializes and converts). Headless: run `python -m utils.batch.eln_archive …` first, then batch the staging tree with `--folders`. |
+| Detection says "Unrecognised input" for a materialized ELN folder | The root has neither `<folder>.eln.json` sidecars nor folders matching the experiment pattern | The GUI auto-detects `eln_staging` when sidecars are present and passes the exact folders; headless, pass `--folders` explicitly. If it still misses, check that materialization wrote `<folder>.eln.json` sidecars. |
 | Batch output also appears under `investigations/` | Default GAP-7 registration links output directories written elsewhere into `investigations/` | Pass `--no-link-output` (GUI: **Do not register output in investigations**) for scratch/demo output. |
 | Only some experiments converted | Not every top-level folder matches the experiment pattern | Use `--folders` to name them explicitly, or widen `--experiment-pattern`. |
 | Conversion stalls or is very slow | Pointed at an entire dataset root with thousands of files | Convert one experiment at a time with `--folders`, and note that detection scans are bounded (counts can be a lower bound). |

@@ -42,7 +42,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 from utils.batch.eln_defaults import (
     NEUTRAL_INDEX_SCHEMA,
@@ -407,9 +407,28 @@ def load_archive(
     if not root.is_dir():
         raise FileNotFoundError(f"ELN archive not found: {root}")
 
-    active = profile if profile is not None else _active_profile()
-    parser_obj = parser if parser is not None else active.get_eln_parser()
-    conditions_obj = conditions if conditions is not None else active.get_eln_conditions()
+    # Freshly unzipped exports often nest the real archive one level down
+    # (``<selected>/<export>/manifest.txt`` + ``doc_*``).  Descend only to the
+    # single unambiguous candidate; ``find_researchspace_archive_root`` returns
+    # ``None`` for anything ambiguous so a caller never converts the wrong root.
+    from utils.input_detection import find_researchspace_archive_root
+
+    resolved_root = find_researchspace_archive_root(root)
+    if resolved_root is not None and resolved_root != root:
+        logger.info("ELN archive root is one level down: %s", resolved_root)
+        root = resolved_root
+
+    # Resolve the active profile only for the plugins the caller did not pass
+    # in.  The GUI resolves both on the main thread (D2) and must not trigger
+    # ``get_profile()`` from the worker thread.
+    parser_obj = parser
+    conditions_obj = conditions
+    if parser_obj is None or conditions_obj is None:
+        active = profile if profile is not None else _active_profile()
+        if parser_obj is None:
+            parser_obj = active.get_eln_parser()
+        if conditions_obj is None:
+            conditions_obj = active.get_eln_conditions()
 
     documents: List[ElnDocument] = []
     for entry in _iter_records(parser_obj, root):
@@ -468,6 +487,7 @@ def materialize(
     only: Optional[Sequence[str]] = None,
     include_empty: bool = False,
     dry_run: bool = False,
+    progress: Optional[Callable[[int, int], None]] = None,
 ) -> Dict[str, Any]:
     """Materialize payload folders and sidecars under *staging_dir*.
 
@@ -478,10 +498,15 @@ def materialize(
         include_empty: Also materialize documents with no narrative,
             attachments or images.
         dry_run: Compute the plan without touching the filesystem.
+        progress: Optional ``progress(done, total)`` callback invoked once per
+            selected document (used by the GUI to show
+            ``Preparing ELN archive… 12/55``).  Exceptions from the callback
+            are swallowed so a UI hiccup can never abort a conversion.
 
     Returns:
-        A JSON-friendly summary: ``counts``, ``written`` (folder + sidecar
-        paths), ``skipped`` (doc ids with the reason) and ``inventory``.
+        A JSON-friendly summary: ``counts``, ``folders`` (materialized folder
+        names), ``written`` (folder + sidecar paths), ``skipped`` (doc ids with
+        the reason) and ``inventory``.
     """
     staging = Path(staging_dir)
     selected: List[ElnDocument] = []
@@ -500,7 +525,8 @@ def materialize(
         staging.mkdir(parents=True, exist_ok=True)
 
     written: List[Dict[str, Any]] = []
-    for doc in selected:
+    total = len(selected)
+    for index, doc in enumerate(selected, start=1):
         target = staging / doc.staging_name
         payload: List[str] = []
         if not dry_run:
@@ -580,6 +606,11 @@ def materialize(
                 "missing_binaries": len(doc.missing_binaries),
             }
         )
+        if progress is not None:
+            try:
+                progress(index, total)
+            except Exception:  # noqa: BLE001 - a UI callback must never abort materialization
+                pass
 
     return {
         "schema": _sidecar_schema(archive.eln),
@@ -587,6 +618,7 @@ def materialize(
         "dry_run": bool(dry_run),
         "counts": archive.inventory(),
         "selected": len(selected),
+        "folders": [doc.staging_name for doc in selected],
         "written": written,
         "skipped": skipped,
     }

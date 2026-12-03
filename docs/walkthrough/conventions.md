@@ -44,8 +44,8 @@ python -m utils.batch --data-root "C:\path\to\input" --detect-only --json
 | Detected kind | What it looks like | Next step |
 |---------------|--------------------|-----------|
 | `experiment_folders` | Top-level folders whose names match the experiment pattern (neutral default `^E(\d+)`), each holding data files | Run the batch pipeline directly. |
-| `researchspace_eln` | `doc_*` folders of `archivalDocument` XML, optionally with `manifest.txt`, `documentSchema.xsd`, `folderTree.xml` | Materialize with `python -m utils.batch.eln_archive`, then batch the staging tree. |
-| `eln_staging` | A tree materialized by `utils.batch.eln_archive`: payload folders with sibling `<folder>.eln.json` sidecars | Run the batch conversion with an experiment pattern matching those folder names (or the profile default). |
+| `researchspace_eln` | `doc_*` folders of `archivalDocument` XML, optionally with `manifest.txt`, `documentSchema.xsd`, `folderTree.xml` | Select it in the GUI batch dialog and press Start (materializes + converts). Headless: `python -m utils.batch.eln_archive` then batch the staging tree. |
+| `eln_staging` | A tree materialized by `utils.batch.eln_archive`: payload folders with sibling `<folder>.eln.json` sidecars | Select it directly; the GUI passes the exact staged folder names to the pipeline (no pattern needed). |
 | `investigation` | A JSON document containing a `studies` array | Open/inspect it; it is an output, not a data root. |
 | `profile` | A directory with `profile.json` and `config/` | Pass it with `--profile`; it is not a data root. |
 | `mixed` | Several families side by side | Select the specific root instead of the parent. |
@@ -58,9 +58,11 @@ python -m utils.batch --data-root "C:\path\to\input" --detect-only --json
 **The experiment pattern is yours to set.** Detection and the pipeline use the
 profile's `experiment_folder.pattern` (neutral default `^E(\d+)`). The GUI batch
 dialog has an **Experiment folder pattern** field for exceeding that default
-(for example `^(EXP\d+)`, or `^([A-Za-z]*\d+)` for materialized ELN folders);
-the CLI equivalent is `--experiment-pattern`. Leaving the field at the profile
-default is the right choice when the profile already declares the naming rule.
+(for example `^(EXP\d+)`); the CLI equivalent is `--experiment-pattern`.
+Materialized ELN staging no longer needs a pattern override: the GUI (and
+`--folders`) pass the exact staged folder names. Leaving the field at the
+profile default is the right choice when the profile already declares the
+naming rule.
 
 ---
 
@@ -173,6 +175,9 @@ Export so the archive contains everything the importer needs:
 A record whose XML is present but whose attachment binary is missing still
 materializes, but the attachment ledger will mark it missing. Check the export
 summary line ("attachments present / missing") before converting.
+
+The GUI one-step flow is **Run Batch Pipeline → select the unzipped export →
+Start**; the optional headless preview is:
 
 ```bat
 python -m utils.batch.eln_archive --archive "C:\path\to\eln-export" --staging ".\staging" --dry-run
@@ -413,7 +418,7 @@ Observed repeatedly in real conversions, in rough order of frequency:
 | `~$`/lock/temp files in the source | Phantom data files | Clean the tree before scanning. |
 | Mixed assay families in one folder | Wrong or generic classification | Split into `FACS/`, `Microscopy/`, `ELISA/` subfolders. |
 | Units in inconsistent styles | Unit normalisation guesses | One unit style per dataset; units attached to values. |
-| Materialized ELN folders vs `^E(\d+)` | Nothing converts; "unknown folder" | Set the GUI **Experiment folder pattern** field (or `--experiment-pattern "^([A-Za-z]*\d+)"`), or use `--folders`. A staging root with sidecars already detects as `eln_staging`. |
+| Materialized ELN folders vs `^E(\d+)` | Nothing converts; "unknown folder" | Select the staging root in the GUI; it detects as `eln_staging` and the exact folders are passed automatically. Headless: use `--folders` (exact names) instead of a pattern. |
 | Wrong or incomplete profile | Generic classification, empty templates | Pass `--profile` and fix "falling back to core config" warnings. |
 | Long/Unicode paths on Windows | Write or read failures | Short ASCII roots, `set "PYTHONUTF8=1"`. |
 

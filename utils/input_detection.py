@@ -501,6 +501,41 @@ def _detect_eln_staging(
     )
 
 
+def find_researchspace_archive_root(path: "str | Path") -> Optional[Path]:
+    """Return the ResearchSpace archive root at or just below *path*.
+
+    A freshly unzipped export often nests the actual archive one level down
+    (``<selected>/<export>/manifest.txt`` + ``doc_*`` folders).  This helper
+    returns *path* when it already carries a ResearchSpace signature, otherwise
+    the **single** immediate child directory that does.
+
+    More than one candidate (or none) returns ``None`` so a caller never
+    silently converts the wrong root; a nested result is reported as a warning
+    by :func:`detect_input` and by the GUI instead of being guessed silently.
+    """
+    root = Path(path).expanduser()
+    try:
+        if not root.is_dir():
+            return None
+    except OSError:
+        return None
+
+    entries = _safe_iterdir(root)
+    if _detect_researchspace_eln(root, entries) is not None:
+        return root
+
+    candidates: List[Path] = []
+    for entry in entries:
+        if not _entry_is_dir(entry):
+            continue
+        child = Path(entry.path)
+        if _detect_researchspace_eln(child, _safe_iterdir(child)) is not None:
+            candidates.append(child)
+            if len(candidates) > 1:
+                return None
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _detect_researchspace_eln(root: Path, entries: List[os.DirEntry]) -> Optional[InputDetection]:
     """Return an ELN detection when *root* carries a ResearchSpace signature."""
     manifest_text = ""
@@ -584,8 +619,9 @@ def _detect_researchspace_eln(root: Path, entries: List[os.DirEntry]) -> Optiona
         },
         warnings=warnings,
         recommended_action=(
-            "Materialize the archive with the ELN importer before batch conversion: "
-            f'python -m utils.batch.eln_archive --archive "{root}" --staging <dir>'
+            "Materialize and convert it automatically with the Start button in "
+            "the batch dialog (advanced/headless: "
+            f'python -m utils.batch.eln_archive --archive "{root}" --staging <dir>).'
         ),
     )
 
@@ -911,6 +947,25 @@ def detect_input(
             signals.append(experiment_detection)
 
     if not signals:
+        # Freshly unzipped exports often nest the real archive one level down
+        # (``<selected>/<export>/manifest.txt`` + ``doc_*``).  Descend only when
+        # exactly one child carries the ResearchSpace signature; anything
+        # ambiguous stays ``unknown`` and is never converted silently.
+        nested_root = find_researchspace_archive_root(root)
+        if nested_root is not None and nested_root != root:
+            nested_detection = _detect_researchspace_eln(nested_root, _safe_iterdir(nested_root))
+            if nested_detection is not None:
+                nested_detection.path = root
+                nested_detection.counts["archive_root"] = str(nested_root)
+                nested_detection.details.insert(
+                    0, f"Archive root (one level down): {nested_root.name}"
+                )
+                nested_detection.warnings.append(
+                    "The ResearchSpace export is nested one level down; the "
+                    f"selected folder is not the archive root itself ({nested_root})."
+                )
+                return nested_detection
+
         unknown = InputDetection(
             path=root,
             kind="unknown",

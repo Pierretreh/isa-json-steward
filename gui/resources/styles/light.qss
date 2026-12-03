@@ -457,6 +457,15 @@ QDialog {
     color: #2c3e50;
 }
 
+/* Dialog scroll area (e.g. BatchProcessingDialog): the viewport and its
+   content widget are plain QWidgets and would otherwise paint the default
+   palette inside the dialog surface (parity with the #sidebar /
+   #contentPage QScrollArea rules above). */
+QDialog QScrollArea,
+QDialog QScrollArea > QWidget > QWidget {
+    background-color: #f5f5f5;
+}
+
 QDialog QLabel {
     color: #2c3e50;
 }

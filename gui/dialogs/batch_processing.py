@@ -14,8 +14,8 @@ root) **on the main thread** before starting the worker, and never calls
 import re
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSlot
-from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtCore import QRect, Qt, QTimer, QUrl, pyqtSlot
+from PyQt6.QtGui import QDesktopServices, QGuiApplication
 from PyQt6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QTreeWidget,
     QTreeWidgetItem,
@@ -39,7 +40,8 @@ from PyQt6.QtWidgets import (
 from utils.input_detection import DEFAULT_EXPERIMENT_PATTERN, detect_input, format_detection
 
 from ..agent_tools.ids import set_test_id
-from ..batch_runner import BatchConfig, BatchWorker
+from ..batch_runner import BatchConfig, BatchWorker, ElnBatchWorker
+from ..eln_import import default_staging_parent, default_staging_path, staged_folder_names
 from ..widgets.common import ActionButton, InfoCard, PrimaryButton, SectionHeader, set_ui_role
 
 # Matches the per-experiment classification line produced by
@@ -97,6 +99,14 @@ _OLS_CHECKBOX_TIP = (
 class BatchProcessingDialog(QDialog):
     """Modal dialog to run the 7-stage batch pipeline."""
 
+    #: Smallest scrollable viewport kept even on very small screens, so the
+    #: configuration form stays usable while the footer stays on-screen.
+    _MIN_SCROLL_HEIGHT = 160
+
+    #: Slack reserved for window decorations / window-manager frames when
+    #: capping the dialog to the screen's available geometry.
+    _SCREEN_MARGIN = 32
+
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         set_test_id(self, "dialog.batchProcessing", accessible_name="Batch pipeline dialog")
@@ -107,14 +117,52 @@ class BatchProcessingDialog(QDialog):
         self._report_path: str | None = None
         # Monotonic token used to drop stale debounced detection callbacks.
         self._detection_token = 0
+        # Auto-fill bookkeeping: a field the user edited keeps its value when
+        # the selected archive (and therefore the derived default) changes.
+        self._staging_auto = True
+        self._investigation_id_auto = True
+        self._investigation_title_auto = True
+        self._eln_archive_root: str | None = None
+        self._staging_root: str | None = None
+        self._staging_removed = False
         self._setup_ui()
+        # The dialog's content is taller than a 768 px-tall screen, so it must
+        # open pre-fitted instead of relying on the window manager to clip it.
+        available = self._available_geometry()
+        if available is not None:
+            self._fit_to_available_geometry(available)
 
     # ------------------------------------------------------------------
     # UI construction
     # ------------------------------------------------------------------
 
     def _setup_ui(self) -> None:
-        layout = QVBoxLayout(self)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Everything whose height varies (configuration form, ELN panel,
+        # validation layers, progress log, results) lives inside a scroll
+        # area; the Start/Cancel/Close footer below stays outside it so it is
+        # always reachable, however small the screen or long the content.
+        self.scroll_area = QScrollArea()
+        set_test_id(
+            self.scroll_area,
+            "dialog.batchProcessing.scrollArea",
+            accessible_name="Batch pipeline options",
+        )
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QScrollArea.Shape.NoFrame)
+        # Horizontal scrolling stays available only as a fallback: the dialog
+        # sizes itself to the form's minimum width whenever the screen allows
+        # (see _fit_to_available_geometry), so the bar is normally hidden.
+
+        self.content_widget = QWidget()
+        layout = QVBoxLayout(self.content_widget)
+        layout.setContentsMargins(11, 11, 11, 11)
+        layout.setSpacing(6)
+        self.scroll_area.setWidget(self.content_widget)
+        root.addWidget(self.scroll_area, 1)
 
         # --- Setup section -------------------------------------------
         layout.addWidget(SectionHeader("Pipeline Setup"))
@@ -194,6 +242,91 @@ class BatchProcessingDialog(QDialog):
         self.detection_label.setStyleSheet("padding: 2px;")
         form.addRow(self.detection_label)
 
+        # --- ELN archive panel (shown only for a ResearchSpace export) ----
+        # Selecting an unzipped archive is enough: pressing Start materializes
+        # it into the auto-generated staging folder and converts it in one run.
+        self.eln_panel = QWidget()
+        set_test_id(
+            self.eln_panel,
+            "dialog.batchProcessing.elnPanel",
+            accessible_name="ELN archive options",
+        )
+        eln_layout = QVBoxLayout(self.eln_panel)
+        eln_layout.setContentsMargins(0, 4, 0, 4)
+        eln_layout.setSpacing(4)
+
+        self.eln_explanation = QLabel(
+            "ResearchSpace ELN archive detected. Pressing Start materializes it "
+            "into a staging folder and runs the batch pipeline automatically — "
+            "no terminal or extra command needed."
+        )
+        self.eln_explanation.setWordWrap(True)
+        self.eln_explanation.setTextFormat(Qt.TextFormat.PlainText)
+        set_ui_role(self.eln_explanation, "muted")
+        eln_layout.addWidget(self.eln_explanation)
+
+        staging_row = QHBoxLayout()
+        self.staging_path_edit = QLineEdit()
+        set_test_id(
+            self.staging_path_edit,
+            "dialog.batchProcessing.stagingPathField",
+            accessible_name="ELN staging folder",
+        )
+        self.staging_path_edit.setPlaceholderText(
+            "Auto-generated user-writable staging folder (outside the archive)"
+        )
+        self.staging_path_edit.setAccessibleDescription(
+            "Where materialized ELN records are written; kept after the run for diagnosis"
+        )
+        self.staging_path_edit.textEdited.connect(self._on_staging_path_edited)
+        self.browse_staging_btn = QPushButton("Browse...")
+        set_test_id(
+            self.browse_staging_btn,
+            "dialog.batchProcessing.browseStagingButton",
+            accessible_name="Browse for the ELN staging folder",
+        )
+        self.browse_staging_btn.setFixedWidth(80)
+        self.browse_staging_btn.clicked.connect(self._browse_staging_path)
+        staging_row.addWidget(self.staging_path_edit)
+        staging_row.addWidget(self.browse_staging_btn)
+        eln_layout.addLayout(staging_row)
+
+        self.include_empty_check = QCheckBox("Include empty records")
+        set_test_id(
+            self.include_empty_check,
+            "dialog.batchProcessing.includeEmptyCheck",
+            accessible_name="Include empty ELN records",
+        )
+        self.include_empty_check.setAccessibleDescription(
+            "Materialize records with no narrative, attachments or images"
+        )
+        self.include_empty_check.setChecked(False)
+        self.include_empty_check.setToolTip(
+            "Off by default: records with no narrative, attachments or images are "
+            "skipped. Enable to keep them as (mostly empty) studies."
+        )
+        eln_layout.addWidget(self.include_empty_check)
+
+        self.keep_staging_check = QCheckBox("Keep staging tree after a successful run")
+        set_test_id(
+            self.keep_staging_check,
+            "dialog.batchProcessing.keepStagingCheck",
+            accessible_name="Keep ELN staging tree",
+        )
+        self.keep_staging_check.setAccessibleDescription(
+            "Keep the materialized records on disk so the run can be inspected"
+        )
+        self.keep_staging_check.setChecked(True)
+        self.keep_staging_check.setToolTip(
+            "On by default: the materialized staging tree is kept and its path is "
+            "shown in the results. The tree is always kept when a run fails. "
+            "Turn this off to remove it after a successful conversion."
+        )
+        eln_layout.addWidget(self.keep_staging_check)
+
+        self.eln_panel.hide()
+        form.addRow(self.eln_panel)
+
         self.output_dir_edit = QLineEdit()
         set_test_id(
             self.output_dir_edit,
@@ -221,6 +354,7 @@ class BatchProcessingDialog(QDialog):
             accessible_name="Investigation ID",
         )
         self.investigation_id_edit.setPlaceholderText("e.g. inv_default")
+        self.investigation_id_edit.textEdited.connect(self._on_investigation_id_edited)
         form.addRow("Investigation ID", self.investigation_id_edit)
 
         # Optional investigation metadata (CLI parity: --investigation-title,
@@ -239,6 +373,7 @@ class BatchProcessingDialog(QDialog):
         self.investigation_title_edit.setAccessibleDescription(
             "Investigation title override; blank keeps the core default"
         )
+        self.investigation_title_edit.textEdited.connect(self._on_investigation_title_edited)
         form.addRow("Investigation title", self.investigation_title_edit)
 
         self.investigation_description_edit = QLineEdit()
@@ -409,7 +544,22 @@ class BatchProcessingDialog(QDialog):
         self._setup_results_ui()
         layout.addWidget(self.results_widget)
 
-        # --- Action buttons --------------------------------------------
+        # Detection follows the data-root field and the experiment pattern,
+        # debounced so typing never triggers a scan per keystroke; also runs on
+        # dialog open.
+        self.data_root_edit.textChanged.connect(self._schedule_detection)
+        self.experiment_pattern_edit.textChanged.connect(self._schedule_detection)
+        self._refresh_detection()
+
+        # --- Fixed action footer (outside the scroll area) --------------
+        # Start/Cancel/Close and the validation error stay pinned to the
+        # dialog's bottom edge, so Start is reachable without scrolling even
+        # when the configuration content is taller than the screen.
+        self.footer_widget = QWidget()
+        footer_layout = QVBoxLayout(self.footer_widget)
+        footer_layout.setContentsMargins(11, 6, 11, 11)
+        footer_layout.setSpacing(4)
+
         actions = QHBoxLayout()
         self.start_btn = PrimaryButton(
             "Start",
@@ -436,19 +586,14 @@ class BatchProcessingDialog(QDialog):
         actions.addWidget(self.close_btn)
 
         actions.addStretch()
-        layout.addLayout(actions)
-
-        # Detection follows the data-root field and the experiment pattern,
-        # debounced so typing never triggers a scan per keystroke; also runs on
-        # dialog open.
-        self.data_root_edit.textChanged.connect(self._schedule_detection)
-        self.experiment_pattern_edit.textChanged.connect(self._schedule_detection)
-        self._refresh_detection()
+        footer_layout.addLayout(actions)
 
         self.error_label = QLabel("")
         self.error_label.setStyleSheet("color: #c0392b; padding: 2px;")
         self.error_label.setWordWrap(True)
-        layout.addWidget(self.error_label)
+        footer_layout.addWidget(self.error_label)
+
+        root.addWidget(self.footer_widget)
 
     def _setup_results_ui(self) -> None:
         layout = QVBoxLayout(self.results_widget)
@@ -523,6 +668,21 @@ class BatchProcessingDialog(QDialog):
         report_row.addWidget(self.open_folder_btn)
         report_row.addStretch()
         layout.addLayout(report_row)
+
+        # Staging path (ELN runs) — selectable so the user can open/copy it.
+        self.staging_result_label = QLabel("")
+        set_test_id(
+            self.staging_result_label,
+            "dialog.batchProcessing.stagingResultLabel",
+            accessible_name="ELN staging folder used",
+        )
+        self.staging_result_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.staging_result_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.staging_result_label.setWordWrap(True)
+        self.staging_result_label.hide()
+        layout.addWidget(self.staging_result_label)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -600,6 +760,147 @@ class BatchProcessingDialog(QDialog):
             self.output_dir_edit.setText(path)
 
     # ------------------------------------------------------------------
+    # ELN import helpers
+    # ------------------------------------------------------------------
+
+    def _on_staging_path_edited(self, _text: str) -> None:
+        """Stop auto-replacing the staging path once the user edits it."""
+        self._staging_auto = False
+
+    def _on_investigation_id_edited(self, _text: str) -> None:
+        """Keep a user-entered investigation id when the archive changes."""
+        self._investigation_id_auto = False
+
+    def _on_investigation_title_edited(self, _text: str) -> None:
+        """Keep a user-entered investigation title when the archive changes."""
+        self._investigation_title_auto = False
+
+    def _browse_staging_path(self) -> None:
+        """Pick the staging folder (or a parent to place it in)."""
+        start = self.staging_path_edit.text().strip() or str(default_staging_parent())
+        path = QFileDialog.getExistingDirectory(self, "Select ELN Staging Folder", start)
+        if path:
+            self._staging_auto = False
+            self.staging_path_edit.setText(path)
+
+    @staticmethod
+    def _sanitize_investigation_id(name: str) -> str:
+        """Derive a stable investigation id from an archive folder name."""
+        slug = re.sub(r"[^0-9A-Za-z]+", "_", (name or "").strip()).strip("_").lower()
+        return f"inv_{slug}" if slug else "inv_eln_archive"
+
+    def _apply_archive_defaults(self, archive_root: str) -> None:
+        """Derive editable investigation id/title from the archive name."""
+        stem = Path(archive_root).name or "ELN archive"
+        if self._investigation_id_auto or not self.investigation_id_edit.text().strip():
+            self.investigation_id_edit.setText(self._sanitize_investigation_id(stem))
+        if self._investigation_title_auto or not self.investigation_title_edit.text().strip():
+            self.investigation_title_edit.setText(stem)
+
+    def _update_eln_panel(self, detection) -> None:
+        """Show the ELN panel and auto-fill its defaults for an archive."""
+        if detection is not None and detection.kind == "researchspace_eln":
+            archive_root = str(detection.counts.get("archive_root") or detection.path)
+            self._eln_archive_root = archive_root
+            self.eln_panel.show()
+            self.eln_explanation.setAccessibleDescription(
+                f"ResearchSpace archive: {archive_root}. Start materializes and converts it."
+            )
+            if self._staging_auto or not self.staging_path_edit.text().strip():
+                self.staging_path_edit.setText(str(default_staging_path(archive_root)))
+            self._apply_archive_defaults(archive_root)
+        else:
+            self.eln_panel.hide()
+            self._eln_archive_root = None
+
+    def _eln_plugins(self):
+        """Resolve the active profile's ELN plugins on this thread (D2).
+
+        Returns ``(parser, conditions, warnings)``.  Plugin-load warnings are
+        surfaced in the worker log rather than silently degrading to neutral.
+        """
+        try:
+            from ..eln_import import resolve_eln_plugins
+
+            return resolve_eln_plugins()
+        except Exception as exc:  # noqa: BLE001 - neutral defaults always work
+            from utils.batch.eln_defaults import NeutralElnConditions, NeutralElnParser
+
+            return (
+                NeutralElnParser(),
+                NeutralElnConditions(),
+                [f"ELN profile plugins unavailable, using neutral defaults: {exc}"],
+            )
+
+    @staticmethod
+    def _staging_inside_archive(staging: str, archive_root: str) -> bool:
+        """Whether *staging* would write inside *archive_root*."""
+        try:
+            staging_path = Path(staging).expanduser().resolve()
+            archive_path = Path(archive_root).expanduser().resolve()
+        except OSError:
+            return False
+        if staging_path == archive_path:
+            return True
+        try:
+            staging_path.relative_to(archive_path)
+        except ValueError:
+            return False
+        return True
+
+    def _batch_config_kwargs(self) -> dict:
+        """Collect the shared setup-field snapshot for a worker config."""
+        selected_layers = [name for name, check in self._layer_checks.items() if check.isChecked()]
+        if self.ols_check.isChecked():
+            selected_layers.append("ols")
+        return dict(
+            data_root=self.data_root_edit.text().strip(),
+            output_dir=self.output_dir_edit.text().strip(),
+            investigation_id=self.investigation_id_edit.text().strip() or "inv_default",
+            investigation_title=self.investigation_title_edit.text().strip(),
+            investigation_description=self.investigation_description_edit.text().strip(),
+            investigation_partner=self.partner_edit.text().strip(),
+            templates_root=self._templates_root(),
+            reference_investigation=self.reference_investigation_edit.text().strip(),
+            attachment_ledger_schema=self._attachment_ledger_schema(),
+            experiment_pattern=self.experiment_pattern_edit.text().strip(),
+            skip_conversion=self.skip_conversion_check.isChecked(),
+            skip_validation=self.skip_validation_check.isChecked(),
+            bind_profile=self.bind_profile_check.isChecked(),
+            no_link_output=self.no_link_output_check.isChecked(),
+            validation_layers=",".join(selected_layers),
+            enable_ols=self.ols_check.isChecked(),
+        )
+
+    def _connect_worker_signals(self, worker: BatchWorker) -> None:
+        """Connect the shared batch signals used by both worker classes."""
+        worker.stageChanged.connect(self._on_stage_changed)
+        worker.progressPct.connect(self._on_progress)
+        worker.logLine.connect(self._on_log_line)
+        worker.failed.connect(self._on_failed)
+        worker.succeeded.connect(self._on_succeeded)
+
+    def _detect_current(self):
+        """Return the current detection for the data-root field, or ``None``."""
+        data_root = self.data_root_edit.text().strip()
+        if not data_root:
+            return None
+        try:
+            from utils.config_loader import get_profile
+
+            profile = get_profile()
+        except Exception:  # noqa: BLE001 - detection works without a profile
+            profile = None
+        try:
+            return detect_input(
+                data_root,
+                profile=profile,
+                experiment_pattern=self.experiment_pattern_edit.text().strip() or None,
+            )
+        except Exception:  # noqa: BLE001 - never block Start on detection
+            return None
+
+    # ------------------------------------------------------------------
     # Input detection (automatic feedback for the data-root picker)
     # ------------------------------------------------------------------
 
@@ -646,6 +947,7 @@ class BatchProcessingDialog(QDialog):
                 "",
                 "muted",
             )
+            self._update_eln_panel(None)
             return
 
         profile = None
@@ -668,16 +970,21 @@ class BatchProcessingDialog(QDialog):
                 "",
                 "warning",
             )
+            self._update_eln_panel(None)
             return
 
         # One-line detection plus the recommended next step (the full details
-        # and counts live in the tooltip).
+        # and counts live in the tooltip).  For a ResearchSpace archive the GUI
+        # now performs the materialization itself, so point at Start.
         text = detection.message
-        if detection.recommended_action:
+        if detection.kind == "researchspace_eln":
+            text = f"{text} Press Start to prepare and convert it automatically."
+        elif detection.recommended_action:
             text = f"{text} {detection.recommended_action}"
         tooltip = format_detection(detection, verbose=True)
         role = self._DETECTION_ROLES.get(detection.kind, "muted")
         self._set_detection_message(text, tooltip, role)
+        self._update_eln_panel(detection)
 
     def _set_detection_message(self, text: str, tooltip: str, role: str) -> None:
         """Apply *text*/*tooltip* to the detection label with a theme-aware role.
@@ -726,6 +1033,10 @@ class BatchProcessingDialog(QDialog):
             self.bind_profile_check,
             self.no_link_output_check,
             self.ols_check,
+            self.staging_path_edit,
+            self.browse_staging_btn,
+            self.include_empty_check,
+            self.keep_staging_check,
             self.start_btn,
         ):
             widget.setEnabled(enabled)
@@ -744,7 +1055,6 @@ class BatchProcessingDialog(QDialog):
 
         data_root = self.data_root_edit.text().strip()
         output_dir = self.output_dir_edit.text().strip()
-        investigation_id = self.investigation_id_edit.text().strip() or "inv_default"
 
         errors = []
         if not data_root:
@@ -760,39 +1070,80 @@ class BatchProcessingDialog(QDialog):
         self.error_label.setText("")
 
         self.results_widget.hide()
+        self.staging_result_label.hide()
+        self._staging_root = None
+        self._staging_removed = False
+        self.progress_bar.setRange(1, 7)
         self.progress_bar.setValue(1)
         self.log_view.setPlainText("")
+        self.error_label.setText("")
 
-        selected = [name for name, check in self._layer_checks.items() if check.isChecked()]
-        if self.ols_check.isChecked():
-            selected.append("ols")
+        kwargs = self._batch_config_kwargs()
+        detection = self._detect_current()
+        kind = detection.kind if detection is not None else "experiment_folders"
 
-        cfg = BatchConfig(
-            data_root=data_root,
-            output_dir=output_dir,
-            investigation_id=investigation_id,
-            investigation_title=self.investigation_title_edit.text().strip(),
-            investigation_description=self.investigation_description_edit.text().strip(),
-            investigation_partner=self.partner_edit.text().strip(),
-            templates_root=self._templates_root(),
-            reference_investigation=self.reference_investigation_edit.text().strip(),
-            attachment_ledger_schema=self._attachment_ledger_schema(),
-            experiment_pattern=self.experiment_pattern_edit.text().strip(),
-            skip_conversion=self.skip_conversion_check.isChecked(),
-            skip_validation=self.skip_validation_check.isChecked(),
-            bind_profile=self.bind_profile_check.isChecked(),
-            no_link_output=self.no_link_output_check.isChecked(),
-            validation_layers=",".join(selected),
-            enable_ols=self.ols_check.isChecked(),
-        )
+        worker: BatchWorker
+        if kind == "researchspace_eln":
+            archive_root = str(
+                (detection.counts.get("archive_root") if detection is not None else None)
+                or data_root
+            )
+            staging = self.staging_path_edit.text().strip() or str(
+                default_staging_path(archive_root)
+            )
+            if self._staging_inside_archive(staging, archive_root):
+                self.error_label.setText(
+                    "The staging folder must be outside the selected archive so "
+                    f"the export is never modified.\nArchive: {archive_root}\n"
+                    f"Staging: {staging}"
+                )
+                return
+            if self._staging_inside_archive(output_dir, archive_root):
+                self.error_label.setText(
+                    "The output directory must also be outside the selected "
+                    f"archive so the export is never modified.\n"
+                    f"Archive: {archive_root}\nOutput: {output_dir}"
+                )
+                return
+            self.staging_path_edit.setText(staging)
+            parser, conditions, plugin_warnings = self._eln_plugins()
+            cfg = BatchConfig(**kwargs)
+            worker = ElnBatchWorker(
+                cfg,
+                archive_path=archive_root,
+                staging_path=staging,
+                include_empty=self.include_empty_check.isChecked(),
+                keep_staging=self.keep_staging_check.isChecked(),
+                parser=parser,
+                conditions=conditions,
+                plugin_warnings=plugin_warnings,
+                parent=self,
+            )
+            worker.phaseChanged.connect(self._on_phase_changed)
+            worker.progress.connect(self._on_prepare_progress)
+            worker.stagingReady.connect(self._on_staging_ready)
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setFormat("Preparing ELN archive…")
+        elif kind == "eln_staging":
+            # Already materialized: skip re-materialization and convert its
+            # payload folders directly (explicit names, no pattern guesswork).
+            folders = staged_folder_names(data_root) or list(
+                (detection.counts.get("folders") if detection is not None else None) or []
+            )
+            if not folders:
+                self.error_label.setText(
+                    "Materialized ELN staging was detected but contains no payload "
+                    f"folders with sidecars: {data_root}"
+                )
+                return
+            cfg = BatchConfig(**kwargs, folders=folders)
+            worker = BatchWorker(cfg, self)
+        else:
+            cfg = BatchConfig(**kwargs)
+            worker = BatchWorker(cfg, self)
 
-        self.worker = BatchWorker(cfg, self)
-        self.worker.stageChanged.connect(self._on_stage_changed)
-        self.worker.progressPct.connect(self._on_progress)
-        self.worker.logLine.connect(self._on_log_line)
-        self.worker.failed.connect(self._on_failed)
-        self.worker.succeeded.connect(self._on_succeeded)
-
+        self.worker = worker
+        self._connect_worker_signals(worker)
         self._set_inputs_enabled(False)
         self.cancel_btn.setEnabled(True)
         self.worker.start()
@@ -805,6 +1156,7 @@ class BatchProcessingDialog(QDialog):
 
     @pyqtSlot(int, str)
     def _on_stage_changed(self, stage: int, title: str) -> None:
+        self.progress_bar.setRange(1, 7)
         self.progress_bar.setValue(stage)
         self.progress_bar.setFormat(f"Stage {stage}/7: {title}")
 
@@ -818,14 +1170,46 @@ class BatchProcessingDialog(QDialog):
         self.log_view.appendPlainText(line)
 
     @pyqtSlot(str)
+    def _on_phase_changed(self, phase: str) -> None:
+        """Show the two-phase ELN flow on the progress bar and in the log."""
+        if phase.lower().startswith("preparing"):
+            self.progress_bar.setRange(0, 0)
+        else:
+            self.progress_bar.setRange(1, 7)
+        self.progress_bar.setFormat(phase)
+        self.log_view.appendPlainText(phase)
+
+    @pyqtSlot(int, int)
+    def _on_prepare_progress(self, done: int, total: int) -> None:
+        """Per-document materialization progress for an ELN archive."""
+        if total <= 0:
+            self.progress_bar.setFormat(f"Preparing ELN archive… {done}")
+            return
+        self.progress_bar.setRange(0, total)
+        self.progress_bar.setValue(done)
+        self.progress_bar.setFormat(f"Preparing ELN archive… {done}/{total}")
+
+    @pyqtSlot(str)
+    def _on_staging_ready(self, staging_root: str) -> None:
+        """Remember and show the staging tree once materialization finishes."""
+        self._staging_root = staging_root
+        self.staging_path_edit.setText(staging_root)
+        self.log_view.appendPlainText(f"Staging folder: {staging_root}")
+
+    @pyqtSlot(str)
     def _on_failed(self, message: str) -> None:
-        self.error_label.setText(f"Batch processing failed: {message}")
+        text = f"Batch processing failed: {message}"
+        if self._staging_root and "staging" not in message.lower():
+            text += f"\nStaging kept at: {self._staging_root}"
+        self.error_label.setText(text)
         self._worker_finished()
 
     @pyqtSlot(object, str)
     def _on_succeeded(self, result, report_path: str) -> None:
         self._result = result
         self._report_path = report_path
+        if isinstance(self.worker, ElnBatchWorker) and not self.keep_staging_check.isChecked():
+            self._staging_removed = True
         self.progress_bar.setValue(7)
         self.progress_bar.setFormat("Complete")
         self._show_results()
@@ -891,6 +1275,20 @@ class BatchProcessingDialog(QDialog):
         else:
             self.report_label.setText("Report: —")
             self.open_folder_btn.setEnabled(False)
+
+        # Tell the user where the materialized ELN staging tree lives (kept by
+        # default; removed only when "Keep staging" was unchecked).
+        if self._staging_root and self._staging_removed:
+            self.staging_result_label.setText(
+                "ELN staging folder removed after the successful run "
+                f"(was: {self._staging_root})"
+            )
+            self.staging_result_label.show()
+        elif self._staging_root:
+            self.staging_result_label.setText(f"ELN staging folder: {self._staging_root}")
+            self.staging_result_label.show()
+        else:
+            self.staging_result_label.hide()
 
         self.results_widget.show()
 
@@ -959,6 +1357,71 @@ class BatchProcessingDialog(QDialog):
 
     def _worker_running(self) -> bool:
         return self.worker is not None and self.worker.isRunning()
+
+    # ------------------------------------------------------------------
+    # Screen fitting (the content is taller than common laptop screens)
+    # ------------------------------------------------------------------
+
+    def _available_geometry(self) -> QRect | None:
+        """Return the available rect of the screen the dialog lives on."""
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is None:  # pragma: no cover - headless without a screen
+            return None
+        return screen.availableGeometry()
+
+    def _fit_to_available_geometry(self, available: QRect) -> QRect:
+        """Cap the dialog and the scrollable viewport to *available*.
+
+        The configuration form's natural height (~945 px) exceeds a
+        1366x768 laptop's usable height, which previously pushed the Start
+        button below the screen edge with no way to scroll to it.  Capping
+        the dialog and giving the scroll area a bounded maximum height keeps
+        the fixed footer (Start/Cancel/Close + error label) on-screen while
+        the variable-height content scrolls.
+
+        Args:
+            available: Usable screen rectangle, e.g.
+                ``QGuiApplication.primaryScreen().availableGeometry()``.
+
+        Returns:
+            The dialog rectangle chosen, with the footer at its bottom edge.
+        """
+        max_width = max(480, available.width() - self._SCREEN_MARGIN)
+        max_height = max(320, available.height() - self._SCREEN_MARGIN)
+
+        # The footer is fixed; give the rest to the scroll area, but never
+        # less than _MIN_SCROLL_HEIGHT so the form stays usable.
+        footer_height = self.footer_widget.sizeHint().height()
+        self.scroll_area.setMaximumHeight(max(self._MIN_SCROLL_HEIGHT, max_height - footer_height))
+        self.setMaximumSize(max_width, max_height)
+
+        # Prefer the form's own minimum width (single-column rows such as the
+        # option checkboxes are wide) so nothing is clipped horizontally; the
+        # vertical scrollbar's width is added so its appearance does not
+        # re-trigger a horizontal bar.  On a narrow screen the scroll area
+        # falls back to horizontal scrolling.
+        content_min_width = max(0, self.content_widget.minimumSizeHint().width())
+        scroll_bar = self.scroll_area.verticalScrollBar()
+        scrollbar_width = scroll_bar.sizeHint().width() if scroll_bar is not None else 0
+        width = min(max_width, max(self.minimumWidth(), content_min_width + scrollbar_width))
+
+        # Use the available height when the content needs it (the form is
+        # ~950 px tall); on a 768 px-tall screen this yields ~736 px and the
+        # scroll area takes the difference.
+        content_height = max(0, self.content_widget.sizeHint().height())
+        height = min(
+            max_height,
+            max(content_height + footer_height, self._MIN_SCROLL_HEIGHT + footer_height),
+        )
+        self.resize(width, height)
+        return self.geometry()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        """Fit the dialog to the current screen before it is displayed."""
+        super().showEvent(event)
+        available = self._available_geometry()
+        if available is not None:
+            self._fit_to_available_geometry(available)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         """Confirm and wait for a running worker before closing."""

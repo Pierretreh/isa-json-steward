@@ -15,6 +15,7 @@ re-exports it for backward compatibility).
 """
 
 from dataclasses import dataclass
+from typing import List, Optional
 
 
 @dataclass
@@ -44,6 +45,10 @@ class BatchConfig:
     #: Experiment-folder name pattern override (empty = the profile/default
     #: pattern; the dialog prefills it from the active profile).
     experiment_pattern: str = ""
+    #: Optional **explicit** folder names (materialized ELN staging).  When
+    #: non-empty the worker bypasses pattern matching and converts exactly
+    #: these folders; ``None`` keeps the historical pattern-based scan.
+    folders: Optional[List[str]] = None
     skip_conversion: bool = True
     skip_validation: bool = True
     #: Opt-in: write the active profile identity into the generated

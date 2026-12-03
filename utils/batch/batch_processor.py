@@ -92,6 +92,7 @@ class BatchProcessor:
         attachment_ledger_schema: Optional[str] = None,
         bind_profile: bool = False,
         link_output: bool = True,
+        folders: Optional[List[str]] = None,
     ):
         """
         Initialize the batch processor.
@@ -128,6 +129,12 @@ class BatchProcessor:
                 scratch/demo output written with ``--output-dir`` elsewhere
                 (CLI ``--no-link-output``).  The output directory, manifests and
                 processing report are still written.
+           folders: Optional **explicit** folder names that bypass the
+               experiment pattern entirely (the GUI uses this for materialized
+               ELN staging folders, whose ``<docId>_<slug>`` names usually do
+               not match the profile/default pattern).  ``None`` keeps the
+               historical pattern-based scan.  A per-call ``folders`` argument
+               to :meth:`process_batch` overrides this value.
         """
         self.investigation_id = investigation_id
         self.reference_investigation = reference_investigation
@@ -137,6 +144,7 @@ class BatchProcessor:
         self.experiment_pattern = experiment_pattern
         self.bind_profile = bind_profile
         self.link_output = link_output
+        self.folders = list(folders) if folders else None
         self.logger = logging.getLogger(__name__)
 
         # Initialize components
@@ -166,6 +174,7 @@ class BatchProcessor:
         enable_ols: bool = False,
         folder_names: Optional[List[str]] = None,
         exclude_folder_names: Optional[List[str]] = None,
+        folders: Optional[List[str]] = None,
     ) -> BatchProcessingResult:
         """
         Process a batch of experiment folders.
@@ -192,6 +201,10 @@ class BatchProcessor:
             folder_names: Optional folder-selection inclusion specs (GAP-3;
                 exact folder name or the pattern's capture-group id).
             exclude_folder_names: Optional folder-selection exclusion specs.
+            folders: Optional **explicit** folder names that bypass the
+                experiment pattern entirely (materialized ELN staging).  Takes
+                precedence over *folder_names*; ``None`` falls back to
+                ``self.folders`` and then the historical pattern-based scan.
 
         Returns:
             BatchProcessingResult object
@@ -218,7 +231,37 @@ class BatchProcessor:
             scanner = FolderScanner(data_root, experiment_pattern=self.experiment_pattern)
             self.scanner = scanner
             selected_folder_names: List[str] = []
-            if folder_names or exclude_folder_names:
+            explicit_folders = [
+                str(name)
+                for name in (folders if folders is not None else self.folders) or []
+                if str(name).strip()
+            ]
+            if explicit_folders:
+                # Explicit-folder path (materialized ELN staging): bypass the
+                # experiment pattern and convert exactly these folders.  An
+                # unknown name still aborts in Stage 1 so nothing half-converts.
+                self.logger.info("Explicit folder selection: %s", ", ".join(explicit_folders))
+                try:
+                    experiments = scanner.scan_experiments(explicit_folders=explicit_folders)
+                except FolderSelectionError as exc:
+                    result.unknown_folders = list(exc.unknown)
+                    for name in exc.unknown:
+                        suggestions = exc.suggestions.get(name) or []
+                        self.logger.error(
+                            "Unknown experiment folder: %s (closest matches: %s)",
+                            name,
+                            ", ".join(suggestions) if suggestions else "none",
+                        )
+                    result.errors.append(
+                        f"Unknown experiment folder(s): {', '.join(exc.unknown)} "
+                        f"(closest matches: "
+                        f"{', '.join(s for n in exc.unknown for s in exc.suggestions.get(n, []))})"
+                    )
+                    result.errors.append("No experiment folders were converted.")
+                    return result
+                selected_folder_names = [exp.experiment_name for exp in experiments]
+                result.selected_folders = selected_folder_names
+            elif folder_names or exclude_folder_names:
                 # GAP-3: folder selection.  Unknown specs raise
                 # FolderSelectionError here (Stage 1) so that NOTHING is
                 # converted — the error is surfaced with closest matches.

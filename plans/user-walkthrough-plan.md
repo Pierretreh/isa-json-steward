@@ -2,7 +2,11 @@
 
 Status: **implemented**. Scope held: documentation and demo-workspace work
 only — no product code, profile, data or test changes. The plan body below is
-the planning-time record and is left unedited except for the status note.
+the planning-time record and is left unedited except for the status note and a
+genericization pass that removes private dataset identifiers (study slugs, ELN
+document ids, organism/substance hints) so the text passes the denylist guard
+([`tests/test_core_is_profile_agnostic.py`](tests/test_core_is_profile_agnostic.py))
+when committed.
 
 ## Final artifacts
 
@@ -14,9 +18,9 @@ the planning-time record and is left unedited except for the status note.
 | Core README pointers | [`README.md`](README.md) | Installation / conventions / walkthrough index links, incl. the generic `<profile-root>/docs/walkthrough/README.md` pointer |
 | Illustrated guide (private) | `<profile-root>/docs/walkthrough/README.md` | 11 sections; 34 embedded PNGs; 20-row GUI-surface → JSON-key map; three source→JSON traces; full validation-report walkthrough |
 | Images + legend sidecars (private) | `<profile-root>/docs/walkthrough/images/` | 40 PNGs (6 deliberately unembedded duplicates); every annotated capture paired with a `.legend.json` |
-| Study examples (private) | `<profile-root>/docs/walkthrough/examples/ukf_study.json`, `…/inm_study.json` | Complete, unedited outputs — dataset A 59,134 B / 2,209 lines, dataset B 41,693 B / 1,501 lines |
+| Study examples (private) | `<profile-root>/docs/walkthrough/examples/study_a.json`, `…/study_b.json` | Complete, unedited outputs — dataset A 59,134 B / 2,209 lines, dataset B 41,693 B / 1,501 lines |
 | Capture manifests (private) | `<profile-root>/docs/walkthrough/capture-manifest.md` and `.json` | Filename → surface → theme → annotated → source/notes, exact commands, environment versions, run counts, `investigations/` before/after fingerprint |
-| Capture script (private) | `<profile-root>/scripts/walkthrough_capture.py` | Reproduces every image, both examples and the manifest; flags `--skip-convert`, `--ukf-folder`, `--doc-id` |
+| Capture script (private) | `<profile-root>/scripts/walkthrough_capture.py` | Reproduces every image, both examples and the manifest; flags `--skip-convert`, `--study-folder`, `--doc-id` |
 
 Verified deliverables: all 34 image references resolve to non-empty PNGs
 (40 captured, 34 embedded); both example JSONs parse and match the guide's
@@ -55,7 +59,7 @@ Produce a user-facing, illustrated walkthrough that lets a new user:
 
 1. Install and launch the application on a supported platform.
 2. Understand the GUI surfaces and what each one is for.
-3. Convert one small study from dataset A (UKF) and one small ELN record from dataset B (partner ELN export).
+3. Convert one small study from dataset A and one small ELN record from dataset B (partner ELN export).
 4. See how the source study is represented in ISA-JSON and where each JSON structure appears in the GUI.
 5. Validate the result and read the processing report.
 6. Prepare source folders and ELN records so the next conversion is smoother.
@@ -118,7 +122,7 @@ The installation guide must correct these rather than copy them forward.
 | `dev` | pytest, pytest-qt, pytest-xdist, black, isort, mypy, flake8, pre-commit | Contributors and test runs |
 | `agent` | `mcp>=1.2,<2` | `python -m gui.agent_tools mcp-serve` only; one-shot CLI/dump/screenshot works without it |
 | `ontology` | `owlready2`, `pyshacl<0.40` | SHACL/OWL validation layers; layers skip gracefully when absent |
-| `conversion` | `czifile`, `fcsparser`, `tifffile`, `openslide-python`, `openslide-bin`, `readlif` | CZI, whole-slide, LIF, heavy FCS conversion; the selected UKF study uses FCS/PNG and does not need it |
+| `conversion` | `czifile`, `fcsparser`, `tifffile`, `openslide-python`, `openslide-bin`, `readlif` | CZI, whole-slide, LIF, heavy FCS conversion; the selected dataset A study uses FCS/PNG and does not need it |
 
 Recommended install lines:
 
@@ -235,16 +239,16 @@ Small enough to convert live, but rich enough to show sources/samples, factors/f
 
 | Role | Study | Source subfolder | Output study | `study.json` size | Samples | Factors | Assays | Data files | Why |
 |------|-------|------------------|--------------|-------------------|---------|---------|--------|------------|-----|
-| A primary | `E20` | `%DS_A_ROOT%\E20_FACS_Wirkstoffe in zwei Konz` | `studies/study_E20` | 51,444 B | 10 | 2 (`treatment`, `concentration`) | 1 FACS | 12 FCS + 1 WSP + 12 PNG | Dose series + controls; small JSON; no CZI conversion |
+| A primary | `E20` | `%DS_A_ROOT%\E20_FACS_<experiment-slug>` | `studies/study_E20` | 51,444 B | 10 | 2 (`treatment`, `concentration`) | 1 FACS | 12 FCS + 1 WSP + 12 PNG | Dose series + controls; small JSON; no CZI conversion |
 | A fallback 1 | `E100` | `%DS_A_ROOT%\E100_*` (the E100 experiment folder) | `studies/study_E100` | 38,395 B | 8 | 2 | 1 FACS | 8 FCS | Smallest FACS; fewer visual assets |
 | A fallback 2 | `E12` | `%DS_A_ROOT%\E12_Explant_DAPI` | `studies/study_E12` | 52,167 B | ~? | ~? | microscopy | ~14 CZI (~5.9 MB each, ~83 MB) | Visual microscopy; heavier and needs conversion extras |
-| B primary | doc `112734` | `%DS_B_ROOT%\doc_Purified-20uM-019-without-MBP-1-hypromellose-112734` | `studies/study_<docid>` | 41,693 B | 6 | 10 | 3 (microscopy, documentation, fluorescence) | 3 attachments (DOCX/PPTX/XLSX) + 1 converted CSV | Smallest rich ELN record; conditions + attachments + multiple assays |
-| B fallback 1 | doc `112858` | `%DS_B_ROOT%\doc_*112858` | `studies/study_<docid>` | 58,568 B | ~? | ~? | ~? | 9 condition lines | Richer conditions, slightly larger |
-| B fallback 2 | doc `113820` | `%DS_B_ROOT%\doc_*113820` | `studies/study_<docid>` | 60,859 B | ~? | ~? | documentation | 18 condition lines, 3 process steps | Best process-sequence demo |
+| B primary | doc `<doc-id-1>` | `%DS_B_ROOT%\doc_<slug>-<doc-id-1>` | `studies/study_<docid>` | 41,693 B | 6 | 10 | 3 (microscopy, documentation, fluorescence) | 3 attachments (DOCX/PPTX/XLSX) + 1 converted CSV | Smallest rich ELN record; conditions + attachments + multiple assays |
+| B fallback 1 | doc `<doc-id-2>` | `%DS_B_ROOT%\doc_*<doc-id-2>` | `studies/study_<docid>` | 58,568 B | ~? | ~? | ~? | 9 condition lines | Richer conditions, slightly larger |
+| B fallback 2 | doc `<doc-id-3>` | `%DS_B_ROOT%\doc_*<doc-id-3>` | `studies/study_<docid>` | 60,859 B | ~? | ~? | documentation | 18 condition lines, 3 process steps | Best process-sequence demo |
 
 Notes:
 
-- A fallback 1 folder name is elided to `E100_*` because its full name contains a private construct token; the exact on-disk name is recorded in the local-only `tmp/walkthrough/env.local`. The primary `E20` folder name is exact and safe to commit.
+- Folder descriptive slugs (`<experiment-slug>`, `<slug>`) and ELN document ids are replaced with placeholders: the real names carry private substance/construct vocabulary and study ids. The exact on-disk names are recorded in the local-only `tmp/walkthrough/env.local`. A fallback 1's folder name is elided to `E100_*` for the same reason.
 - The B primary source doc folder exposes only XML in this checkout; the attachment binaries are resolved from elsewhere in the export by the archive importer. That is why the materialized staging folder and the study's `files/original/attachments/` contain the real DOCX/PPTX/XLSX.
 - `study.json` sizes are measured from the committed clean outputs under `investigations/`; treat them as stable indicators, not guarantees of a fresh conversion.
 
@@ -256,7 +260,7 @@ Stage one folder so the batch pipeline never scans the full 154-folder, ~31k-fil
 set "DS_A_ROOT=<path to dataset A source root>"
 set "PROFILE_ROOT=<path to the external profile>"
 mkdir tmp\walkthrough\a_src
-xcopy "%DS_A_ROOT%\E20_FACS_Wirkstoffe in zwei Konz" "tmp\walkthrough\a_src\E20_FACS_Wirkstoffe in zwei Konz" /E /I /H /Y
+xcopy "%DS_A_ROOT%\E20_FACS_<experiment-slug>" "tmp\walkthrough\a_src\E20_FACS_<experiment-slug>" /E /I /H /Y
 
 isa-json-steward-batch ^
   --data-root tmp\walkthrough\a_src ^
@@ -294,7 +298,7 @@ python -m utils.batch --data-root "%DS_B_ROOT%" --detect-only --json > tmp\walkt
 python -m utils.batch.eln_archive ^
   --archive "%DS_B_ROOT%" ^
   --staging tmp\walkthrough\b_staging ^
-  --only 112734 ^
+  --only <doc-id-1> ^
   --profile "%PROFILE_ROOT%" ^
   --index tmp\walkthrough\b_index.json
 
@@ -526,7 +530,7 @@ private-data/walkthrough/
 | 1. Overview | Who this is for, two-dataset story, what you will build | ~200 | 1 diagram |
 | 2. Data preparation and ELN conventions | Source folder expectations, ELN export vs experiment folders, detect-only, staging, and a summary of the folder/file/ELN conventions | ~1,000 | 2 |
 | 3. GUI tour | Sidebar, dashboard, studies, materials, process sequence, assays, files, images, ontology, templates, settings, status bar | ~1,300 | 12 |
-| 4. Dataset A conversion (UKF) | E20 source → stage → batch → output tree → what changed | ~650 | 3 |
+| 4. Dataset A conversion | E20 source → stage → batch → output tree → what changed | ~650 | 3 |
 | 5. Dataset B conversion (partner ELN) | detect → materialize → batch → output tree → attachment ledger | ~750 | 3 |
 | 6. Study JSON anatomy | Eight excerpts mapped to GUI surfaces and badges | ~1,000 | 8 callouts |
 | 7. Validation and report | Layer table, results chips, report fields, single-file validator | ~450 | 2 |
@@ -591,7 +595,7 @@ These belong in `docs/walkthrough/conventions.md` and should be written as recom
 |------|----------------|--------|
 | Prefix | `E<number>_` for experiment folders | Matches the neutral `^E(\d+)` pattern |
 | Separator | Underscores, ASCII only | Avoid spaces, commas, `µ`, umlauts in paths |
-| Content | `<organism>_<assay>_<short-purpose>` | e.g. `E20_porcine-retina_FACS_drug-dose-response` |
+| Content | `<organism>_<assay>_<short-purpose>` | e.g. `E20_<organism>_FACS_<assay-purpose>` |
 | One assay family per folder | Put mixed data in `FACS/`, `Microscopy/`, `ELN/` subfolders | Classification and file-to-sample mapping stay reliable |
 | No version suffixes | No `_neu`, `_final`, `_2.0` | Versioning belongs in the ELN, not the folder name |
 | Stable ID | Folder prefix = ELN doc ID = study ID suffix | Traceability |
@@ -624,7 +628,7 @@ Rules:
 
 - Units in their own column, normalized to UO terms (`micromolar`, `percent`, `hour`).
 - `Control`, `Vehicle`, `Untreated`, `Positive control`, `Negative control` are explicit values.
-- Modifiers are separate factor values (`after SEC`, `without MBP`, `cleaved`), not concatenated into the treatment name.
+- Modifiers are separate factor values (`after SEC`, `without <tag>`, `cleaved`), not concatenated into the treatment name.
 - Include `n=` or a replicate column; do not encode replicates only in the file name.
 - Use one row per condition; avoid prose-only condition lists when a table is possible.
 
@@ -771,10 +775,10 @@ python -m utils.batch --data-root "%DS_A_ROOT%" --detect-only
 python -m utils.batch --data-root "%DS_B_ROOT%" --detect-only --json
 
 mkdir tmp\walkthrough\a_src
-xcopy "%DS_A_ROOT%\E20_FACS_Wirkstoffe in zwei Konz" "tmp\walkthrough\a_src\E20_FACS_Wirkstoffe in zwei Konz" /E /I /H /Y
+xcopy "%DS_A_ROOT%\E20_FACS_<experiment-slug>" "tmp\walkthrough\a_src\E20_FACS_<experiment-slug>" /E /I /H /Y
 isa-json-steward-batch --data-root tmp\walkthrough\a_src --output-dir tmp\walkthrough\out\a --profile "%PROFILE_ROOT%" --investigation-id inv_a_demo --bind-profile
 
-python -m utils.batch.eln_archive --archive "%DS_B_ROOT%" --staging tmp\walkthrough\b_staging --only 112734 --profile "%PROFILE_ROOT%" --index tmp\walkthrough\b_index.json
+python -m utils.batch.eln_archive --archive "%DS_B_ROOT%" --staging tmp\walkthrough\b_staging --only <doc-id-1> --profile "%PROFILE_ROOT%" --index tmp\walkthrough\b_index.json
 isa-json-steward-batch --data-root tmp\walkthrough\b_staging --output-dir tmp\walkthrough\out\b --profile "%PROFILE_ROOT%" --investigation-id inv_b_demo --experiment-pattern "^([A-Za-z]*\d+)" --bind-profile
 
 python scripts\isa_json_validation.py "tmp\walkthrough\out\a\inv_a_demo\studies\study_E20\study.json"

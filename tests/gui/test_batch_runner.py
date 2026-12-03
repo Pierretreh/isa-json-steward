@@ -67,15 +67,24 @@ class TestBatchConfig:
         # investigations-link opt-out (off by default — existing behavior).
         assert cfg.experiment_pattern == ""
         assert cfg.no_link_output is False
+        # Explicit ELN staging folders are opt-in (None keeps the pattern scan).
+        assert cfg.folders is None
 
     def test_batch_config_is_plain_fields(self):
-        """The config snapshot uses only str/bool fields (thread-safe)."""
+        """The config snapshot uses only plain fields (thread-safe)."""
         from dataclasses import fields
+        from typing import List, Optional
 
         from gui.batch_config import BatchConfig
 
+        plain_types = (str, bool, "str", "bool")
         for f in fields(BatchConfig):
-            assert f.type in (str, bool, "str", "bool"), f"{f.name} is not a plain str/bool"
+            if f.name == "folders":
+                # Explicit ELN staging folders: a plain list of strings (no
+                # Qt/profile objects), so the snapshot stays thread-safe.
+                assert f.type in (Optional[List[str]], "Optional[List[str]]")
+                continue
+            assert f.type in plain_types, f"{f.name} is not a plain str/bool"
 
     def test_batch_config_validation_fields(self):
         """Additive validation-layer fields with safe defaults (no OLS by default)."""
